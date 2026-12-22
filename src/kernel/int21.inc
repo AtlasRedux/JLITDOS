@@ -1,0 +1,3982 @@
+; =============================================================================
+; JLITDOS MS-DOS 6.22 Compatible INT 21h / INT 2Fh / MCB / EXEC Engine
+; src/kernel/int21.inc (Runs in HMA at FFFF:xxxx, Zero Conventional RAM!)
+; =============================================================================
+
+; Saved caller register frame on user's stack during INT 21h:
+;   [BP + 0]  = saved BP
+;   [BP + 2]  = saved ES
+;   [BP + 4]  = saved DS
+;   [BP + 6]  = saved EDI (32-bit safe, or 16-bit DI) -> we use 16-bit DOS frame:
+; Let's use exact 16-bit register frame so AX..ES map cleanly:
+;   push es (+16), push ds (+14), push di (+12), push si (+10),
+;   push dx (+8),  push cx (+6),  push bx (+4),  push ax (+2), push bp (+0)
+;   [BP + 18] = IP, [BP + 20] = CS, [BP + 22] = FLAGS
+%define FR_BP       0
+%define FR_AX       2
+%define FR_BX       4
+%define FR_CX       6
+%define FR_DX       8
+%define FR_SI       10
+%define FR_DI       12
+%define FR_DS       14
+%define FR_ES       16
+%define FR_IP       18
+%define FR_CS       20
+%define FR_FLAGS    22
+
+; =============================================================================
+; Console & Serial Mirror Helpers
+; =============================================================================
+con_init_serial:
+    ; Probe COM1 (0x3F8) for a Microsoft Serial Mouse (1200 7N1, RTS toggle -> 'M')
+    ; BEFORE enabling 115200 8N1 serial console mirroring! If a Serial Mouse is
+    ; attached to COM1, mark LS_COM1_IS_MOUSE=1 so mouse
+    ; movement never injects phantom console keystrokes and JLITMOUS.SYS claims IRQ4!
+    push ax
+    push bx
+    push cx
+    push dx
+    push ds
+
+    mov ax, LOW_STUB_SEG
+    mov ds, ax
+    mov byte [ds:LS_COM1_IS_MOUSE], 0
+
+    mov dx, 0x3FD
+    in al, dx
+    cmp al, 0xFF
+    je .done
+
+    ; Disable COM1 interrupts & drop DTR/RTS low to power-reset serial mouse
+    mov dx, 0x3F9
+    xor al, al
+    out dx, al
+    mov dx, 0x3FC
+    xor al, al
+    out dx, al
+
+    ; Set 1200 baud (divisor 96 = 0x0060), 7N1 (LCR = 0x02)
+    mov dx, 0x3FB
+    mov al, 0x80
+    out dx, al
+    mov dx, 0x3F8
+    mov al, 0x60
+    out dx, al
+    mov dx, 0x3F9
+    xor al, al
+    out dx, al
+    mov dx, 0x3FB
+    mov al, 0x02
+    out dx, al
+    mov dx, 0x3FA
+    mov al, 0x07                ; Reset & clear FIFOs
+    out dx, al
+
+    ; Hold RTS low ~4 ms (4000 ISA port reads) & flush stale RX byte
+    mov dx, 0x3FD
+    mov cx, 4000
+.hold_low:
+    in al, dx
+    loop .hold_low
+    mov dx, 0x3F8
+    in al, dx
+
+    ; Raise DTR | RTS (0x03) and listen up to ~25 ms for 'M' (0x4D) signature!
+    mov dx, 0x3FC
+    mov al, 0x03
+    out dx, al
+    mov cx, 28000
+.wait_sig:
+    mov dx, 0x3FD
+    in al, dx
+    test al, 0x01
+    jz .next_sig
+    mov dx, 0x3F8
+    in al, dx
+    and al, 0x7F
+    cmp al, 'M'
+    je .found_serial_mouse
+.next_sig:
+    loop .wait_sig
+
+    ; No Serial Mouse on COM1 -> Initialize COM1 115200 8N1 for headless telemetry/I/O
+    mov dx, 0x3F9
+    xor al, al
+    out dx, al
+    mov dx, 0x3FB
+    mov al, 0x80
+    out dx, al
+    mov dx, 0x3F8
+    mov al, 0x01
+    out dx, al
+    mov dx, 0x3F9
+    xor al, al
+    out dx, al
+    mov dx, 0x3FB
+    mov al, 0x03
+    out dx, al
+    mov dx, 0x3FA
+    mov al, 0xC7
+    out dx, al
+    mov dx, 0x3FC
+    mov al, 0x0B
+    out dx, al
+    jmp .done
+
+.found_serial_mouse:
+    mov byte [ds:LS_COM1_IS_MOUSE], 1
+
+.done:
+    pop ds
+    pop dx
+    pop cx
+    pop bx
+    pop ax
+    ret
+
+stdout_putc:
+    ; Writes AL to STDOUT (handle 1): fast path con_putc if CON, else disk SFT write!
+    push bx
+    push si
+    push es
+    mov bx, 1
+    call jft_get_sft_off
+    jc .direct_con
+    mov es, [cs:sft_seg]
+    test word [es:si + SFT_MODE], 0x8000
+    jnz .direct_con
+    ; Redirected to a disk file! Write 1 byte from CS:stdout_tmp_ch
+    push ax
+    push cx
+    push dx
+    push ds
+    mov [cs:stdout_tmp_ch], al
+    push cs
+    pop ds
+    mov dx, stdout_tmp_ch
+    mov cx, 1
+    call fat_sft_write
+    pop ds
+    pop dx
+    pop cx
+    pop ax
+    pop es
+    pop si
+    pop bx
+    ret
+.direct_con:
+    pop es
+    pop si
+    pop bx
+    call con_putc
+    ret
+stdout_tmp_ch db 0
+
+con_putc:
+    ; Outputs AL to BIOS TTY (INT 10h AH=0Eh) AND mirrors to COM1 (when not a Serial Mouse!)
+    push ax
+    push bx
+    push dx
+    mov ah, 0x0E
+    mov bx, 0x0007
+    call LOW_STUB_SEG:LS_CALL_INT10
+    pop dx
+    pop bx
+    pop ax
+    ; Skip COM1 mirror if a Serial Mouse owns COM1
+    push ax
+    push cx
+    push dx
+    push ds
+    mov cx, LOW_STUB_SEG
+    mov ds, cx
+    cmp byte [ds:LS_COM1_IS_MOUSE], 0
+    jne .no_ser
+    mov ah, al
+    mov dx, 0x3FD
+    in al, dx
+    cmp al, 0xFF
+    je .no_ser
+    mov cx, 2000
+.wait_tx:
+    in al, dx
+    test al, 0x20
+    jnz .send_tx
+    loop .wait_tx
+    jmp .no_ser
+.send_tx:
+    mov dx, 0x3F8
+    mov al, ah
+    out dx, al
+.no_ser:
+    pop ds
+    pop dx
+    pop cx
+    pop ax
+    ret
+
+con_check_key:
+    ; Returns ZF=0 (key ready) or ZF=1 (no key)
+    ; Checks buffered second scan-code byte, BIOS keyboard (INT 16h AH=01h), and COM1 RX!
+    cmp byte [cs:pending_ext_key], 0
+    jne .ready
+    mov ah, 0x01
+    call LOW_STUB_SEG:LS_CALL_INT16
+    jnz .ready
+    push ds
+    mov ax, LOW_STUB_SEG
+    mov ds, ax
+    cmp byte [ds:LS_COM1_IS_MOUSE], 0
+    pop ds
+    jne .none
+    push dx
+    mov dx, 0x3FD
+    in al, dx
+    pop dx
+    cmp al, 0xFF
+    je .none
+    test al, 0x01
+    jnz .ready
+.none:
+    xor al, al                  ; ZF = 1
+    ret
+.ready:
+    or al, 1                    ; ZF = 0
+    ret
+
+con_getc:
+    ; Blocking read of 1 character -> AL (handles extended BIOS keys & COM1 RX)
+    cmp byte [cs:pending_ext_key], 0
+    je .poll
+    mov al, [cs:pending_ext_key]
+    mov byte [cs:pending_ext_key], 0
+    ret
+.poll:
+    mov ah, 0x01
+    call LOW_STUB_SEG:LS_CALL_INT16
+    jnz .from_bios
+    push ds
+    mov ax, LOW_STUB_SEG
+    mov ds, ax
+    cmp byte [ds:LS_COM1_IS_MOUSE], 0
+    pop ds
+    jne .idle
+    mov dx, 0x3FD
+    in al, dx
+    cmp al, 0xFF
+    je .idle
+    test al, 0x01
+    jnz .from_ser
+.idle:
+    int 0x28                    ; DOS Idle hook
+    jmp .poll
+.from_bios:
+    xor ah, ah
+    call LOW_STUB_SEG:LS_CALL_INT16
+    test al, al
+    jnz .got
+    mov [cs:pending_ext_key], ah
+    xor al, al
+.got:
+    ret
+.from_ser:
+    mov dx, 0x3F8
+    in al, dx
+    cmp al, 0x0A                ; Map lone LF from unix pipes to CR
+    jne .got
+    mov al, 0x0D
+    ret
+
+con_print_cstr_cs:
+    ; Prints NUL-terminated string at CS:SI
+    push ax
+    push si
+.lp:
+    mov al, [cs:si]
+    test al, al
+    jz .out
+    call con_putc
+    inc si
+    jmp .lp
+.out:
+    pop si
+    pop ax
+    ret
+
+; =============================================================================
+; MCB Memory Manager (Conventional RAM + UMBs, exact MS-DOS 6.22 semantics!)
+; =============================================================================
+mcb_init_chains:
+    pushad
+    push ds
+    push es
+
+    ; Query BIOS Conventional Memory size in KB via INT 12h (e.g. 639 or 640 KB)
+    call LOW_STUB_SEG:LS_CALL_INT12 ; AX = KB (e.g. 639 -> 0x9FC0, 640 -> 0xA000)
+    shl ax, 6                   ; Convert KB to paragraphs (64 paras/KB)
+    cmp ax, 0x8000
+    jae .top_ok
+    mov ax, 0x9FC0
+.top_ok:
+    mov bx, LOW_STUB_SEG
+    mov ds, bx
+    mov [ds:LS_TOP_CONV_SEG], ax
+    dec ax
+    mov [ds:LS_BRIDGE_MCB_SEG], ax      ; Reserve 1 top paragraph for 'SC' UMB bridge MCB!
+
+    ; 1. System MCB #0 at 0060:0000 owning Low Stub (0061..00BF = 0x5F paras = 1,520 B)
+    mov cx, SYS_MCB_SEG
+    mov es, cx
+    mov byte [es:MCB_TYPE], MCB_SIG_CONT
+    mov word [es:MCB_OWNER], MCB_OWNER_DOS
+    mov word [es:MCB_SIZE], LOW_STUB_PARAS
+    mov dword [es:MCB_NAME], 'SD  '
+    mov dword [es:MCB_NAME + 4], '    '
+
+    ; 2. Primary Free Conventional RAM MCB at 00C0:0000 .. BRIDGE_MCB_SEG - 1!
+    ;    Size = BRIDGE_MCB_SEG - FIRST_USER_MCB_SEG - 1
+    ;    (e.g. 0x9FBF - 0x00C0 - 1 = 0x9EFE paras = 651,232 bytes = 636.0 KB FREE!!)
+    mov cx, FIRST_USER_MCB_SEG
+    mov es, cx
+    mov byte [es:MCB_TYPE], MCB_SIG_END ; Unlinked by default ('Z')
+    mov word [es:MCB_OWNER], MCB_OWNER_FREE
+    mov dx, [ds:LS_BRIDGE_MCB_SEG]
+    sub dx, FIRST_USER_MCB_SEG
+    dec dx
+    mov word [es:MCB_SIZE], dx
+    mov dword [es:MCB_NAME], 0
+    mov dword [es:MCB_NAME + 4], 0
+
+    mov byte [ds:LS_ALLOC_STRAT], ALLOC_FIRST_FIT
+    mov byte [ds:LS_UMB_LINK_STATE], 0
+
+    pop es
+    pop ds
+    popad
+    ret
+
+; Sets UMB link state (AL = 0 unlink, AL = 1 link)
+mcb_set_umb_link:
+    push ax
+    push bx
+    push ds
+    push es
+    mov bx, LOW_STUB_SEG
+    mov ds, bx
+    cmp word [ds:LS_FIRST_UMB_SEG], 0
+    je .done                    ; Cannot link if no UMBs exist
+    and al, 1
+    mov [ds:LS_UMB_LINK_STATE], al
+
+    ; Walk conventional MCBs starting at SYS_MCB_SEG to find the MCB right before LS_BRIDGE_MCB_SEG
+    mov bx, SYS_MCB_SEG
+.walk:
+    mov es, bx
+    mov cx, [es:MCB_SIZE]
+    inc cx
+    add cx, bx                  ; Next MCB segment
+    cmp cx, [ds:LS_BRIDGE_MCB_SEG]
+    je .found_last_conv
+    cmp byte [es:MCB_TYPE], MCB_SIG_END
+    je .found_last_conv
+    mov bx, cx
+    jmp .walk
+
+.found_last_conv:
+    cmp al, 1
+    je .do_link
+    mov byte [es:MCB_TYPE], MCB_SIG_END
+    jmp .done
+.do_link:
+    mov byte [es:MCB_TYPE], MCB_SIG_CONT
+.done:
+    pop es
+    pop ds
+    pop bx
+    pop ax
+    ret
+
+; Coalesces adjacent free MCBs starting from segment AX (stops at 'Z' or bridge)
+mcb_coalesce_from:
+    push ax
+    push bx
+    push cx
+    push dx
+    push ds
+    push es
+    mov bx, LOW_STUB_SEG
+    mov ds, bx
+.lp:
+    mov es, ax
+    cmp byte [es:MCB_TYPE], MCB_SIG_END
+    je .done
+    mov bx, [es:MCB_SIZE]
+    inc bx
+    add bx, ax                  ; BX = next MCB
+    cmp bx, [ds:LS_BRIDGE_MCB_SEG]
+    je .done
+    cmp word [es:MCB_OWNER], MCB_OWNER_FREE
+    jne .adv
+    push es
+    mov es, bx
+    cmp word [es:MCB_OWNER], MCB_OWNER_FREE
+    mov cl, [es:MCB_TYPE]
+    mov dx, [es:MCB_SIZE]
+    pop es
+    jne .adv
+    ; Merge BX into AX!
+    inc dx
+    add [es:MCB_SIZE], dx
+    mov [es:MCB_TYPE], cl
+    jmp .lp                     ; Re-check merged block with its new neighbor
+.adv:
+    mov ax, bx
+    jmp .lp
+.done:
+    pop es
+    pop ds
+    pop dx
+    pop cx
+    pop bx
+    pop ax
+    ret
+
+mcb_coalesce_umbs:
+    push ax
+    push ds
+    mov ax, LOW_STUB_SEG
+    mov ds, ax
+    mov ax, [ds:LS_FIRST_UMB_SEG]
+    test ax, ax
+    jz .out
+    call mcb_coalesce_from
+.out:
+    pop ds
+    pop ax
+    ret
+
+mcb_coalesce_all:
+    push ax
+    mov ax, SYS_MCB_SEG
+    call mcb_coalesce_from
+    call mcb_coalesce_umbs
+    pop ax
+    ret
+
+; Allocates CX paragraphs from a single chain starting at segment SI (stops before DI_LIMIT)
+; Strategy in BL (0=first, 1=best, 2=last), Owner in DX
+; Out: CF=0 -> AX = allocated payload segment (MCB + 1)
+;      CF=1 -> BX = largest free block in this chain
+mcb_alloc_in_chain:
+    push si
+    push di
+    push bp
+    push es
+
+    mov ax, si
+    call mcb_coalesce_from
+
+    xor bp, bp                  ; BP = chosen MCB segment (0 = none)
+    mov word [cs:alloc_best_sz], 0xFFFF
+    mov word [cs:alloc_max_free], 0
+
+.scan:
+    cmp si, di
+    jae .finish_scan
+    mov es, si
+    cmp word [es:MCB_OWNER], MCB_OWNER_FREE
+    jne .next_mcb
+    mov ax, [es:MCB_SIZE]
+    cmp ax, [cs:alloc_max_free]
+    jbe .chk_fit
+    mov [cs:alloc_max_free], ax
+.chk_fit:
+    cmp ax, cx
+    jb .next_mcb
+
+    ; Block fits! Apply strategy BL & 3:
+    mov bh, bl
+    and bh, 3
+    cmp bh, ALLOC_FIRST_FIT
+    je .pick_immediately
+    cmp bh, ALLOC_LAST_FIT
+    je .pick_candidate
+    ; Best fit:
+    cmp ax, [cs:alloc_best_sz]
+    jae .next_mcb
+    mov [cs:alloc_best_sz], ax
+.pick_candidate:
+    mov bp, si
+    jmp .next_mcb
+
+.pick_immediately:
+    mov bp, si
+    jmp .finish_scan
+
+.next_mcb:
+    cmp byte [es:MCB_TYPE], MCB_SIG_END
+    je .finish_scan
+    mov ax, [es:MCB_SIZE]
+    inc ax
+    add si, ax
+    jmp .scan
+
+.finish_scan:
+    test bp, bp
+    jz .no_fit
+
+    ; Split MCB at BP if [BP:MCB_SIZE] > CX + 1
+    mov es, bp
+    mov ax, [es:MCB_SIZE]
+    mov bh, [es:MCB_TYPE]
+    sub ax, cx
+    cmp ax, 2                   ; At least 1 header + 1 payload para for remainder?
+    jb .take_whole
+
+    ; Create remainder free MCB at BP + 1 + CX
+    dec ax                      ; Remainder payload paragraphs
+    mov [es:MCB_SIZE], cx
+    mov byte [es:MCB_TYPE], MCB_SIG_CONT
+    mov [es:MCB_OWNER], dx
+
+    mov si, bp
+    inc si
+    add si, cx
+    mov es, si
+    mov [es:MCB_TYPE], bh
+    mov word [es:MCB_OWNER], MCB_OWNER_FREE
+    mov [es:MCB_SIZE], ax
+    mov dword [es:MCB_NAME], 0
+    mov dword [es:MCB_NAME + 4], 0
+    jmp .ok_ret
+
+.take_whole:
+    mov [es:MCB_OWNER], dx
+
+.ok_ret:
+    mov ax, bp
+    inc ax                      ; Return payload segment (MCB + 1)
+    pop es
+    pop bp
+    pop di
+    pop si
+    clc
+    ret
+
+.no_fit:
+    mov bx, [cs:alloc_max_free]
+    pop es
+    pop bp
+    pop di
+    pop si
+    stc
+    ret
+
+; Direct UMB allocator for Kernel/XMS/DeviceHigh: CX=paras, DX=owner -> AX=seg (or CF=1, DX=max)
+umb_raw_alloc:
+    push bx
+    push si
+    push di
+    push ds
+    mov ax, LOW_STUB_SEG
+    mov ds, ax
+    mov si, [ds:LS_FIRST_UMB_SEG]
+    test si, si
+    jz .none
+    mov di, 0xF000
+    mov bl, ALLOC_FIRST_FIT
+    call mcb_alloc_in_chain
+    jc .fail
+    mov dx, cx
+    pop ds
+    pop di
+    pop si
+    pop bx
+    clc
+    ret
+.fail:
+    mov dx, bx
+    pop ds
+    pop di
+    pop si
+    pop bx
+    stc
+    ret
+.none:
+    xor dx, dx
+    pop ds
+    pop di
+    pop si
+    pop bx
+    stc
+    ret
+
+; Kernel system table allocator: UMB first, Conventional RAM fallback
+alloc_sys_umb_or_low:
+    call umb_raw_alloc
+    jnc .ok
+    push bx
+    push si
+    push di
+    push ds
+    mov ax, LOW_STUB_SEG
+    mov ds, ax
+    mov si, SYS_MCB_SEG
+    mov di, [ds:LS_BRIDGE_MCB_SEG]
+    mov bl, ALLOC_FIRST_FIT
+    call mcb_alloc_in_chain
+    pop ds
+    pop di
+    pop si
+    pop bx
+.ok:
+    ret
+
+; Full DOS INT 21h AH=48h Allocator (respects LS_ALLOC_STRAT & LS_UMB_LINK_STATE!)
+; In: CX = paras, DX = owner PSP -> Out: CF=0, AX=seg; CF=1, BX=max_free
+dos_alloc_mem:
+    push si
+    push di
+    push ds
+    mov ax, LOW_STUB_SEG
+    mov ds, ax
+    mov bl, [ds:LS_ALLOC_STRAT]
+
+    ; Check if High-Only (0x40) or High-First (0x80) when UMBs are linked!
+    cmp byte [ds:LS_UMB_LINK_STATE], 0
+    je .low_only
+    test bl, (ALLOC_HIGH_ONLY | ALLOC_HIGH_FIRST)
+    jz .low_or_umb
+
+    ; Try UMB chain first!
+    mov si, [ds:LS_FIRST_UMB_SEG]
+    test si, si
+    jz .after_high_try
+    mov di, 0xF000
+    push bx
+    call mcb_alloc_in_chain
+    jnc .high_ok
+    mov [cs:tmp_umb_max], bx
+    pop bx
+    jmp .after_high_try
+.high_ok:
+    add sp, 2
+    pop ds
+    pop di
+    pop si
+    clc
+    ret
+
+.after_high_try:
+    test bl, ALLOC_HIGH_ONLY
+    jz .low_only_merge_max
+    mov bx, [cs:tmp_umb_max]
+    pop ds
+    pop di
+    pop si
+    stc
+    ret
+
+.low_only_merge_max:
+    mov si, SYS_MCB_SEG
+    mov di, [ds:LS_BRIDGE_MCB_SEG]
+    call mcb_alloc_in_chain
+    jnc .ret_ok
+    cmp bx, [cs:tmp_umb_max]
+    jae .ret_err
+    mov bx, [cs:tmp_umb_max]
+    jmp .ret_err
+
+.low_or_umb:
+    ; Low first, then UMB if UMBs are linked!
+    mov si, SYS_MCB_SEG
+    mov di, [ds:LS_BRIDGE_MCB_SEG]
+    push bx
+    call mcb_alloc_in_chain
+    jnc .high_ok
+    mov [cs:tmp_umb_max], bx
+    pop bx
+    mov si, [ds:LS_FIRST_UMB_SEG]
+    test si, si
+    jz .ret_umb_max
+    mov di, 0xF000
+    call mcb_alloc_in_chain
+    jnc .ret_ok
+    cmp bx, [cs:tmp_umb_max]
+    jae .ret_err
+.ret_umb_max:
+    mov bx, [cs:tmp_umb_max]
+    jmp .ret_err
+
+.low_only:
+    mov si, SYS_MCB_SEG
+    mov di, [ds:LS_BRIDGE_MCB_SEG]
+    call mcb_alloc_in_chain
+    jc .ret_err
+
+.ret_ok:
+    pop ds
+    pop di
+    pop si
+    clc
+    ret
+.ret_err:
+    pop ds
+    pop di
+    pop si
+    stc
+    ret
+
+; Frees all MCBs (Conventional & UMB) owned by PSP segment DX
+mcb_free_by_owner:
+    push ax
+    push bx
+    push ds
+    push es
+    mov ax, LOW_STUB_SEG
+    mov ds, ax
+
+    ; 1. Conventional chain
+    mov bx, SYS_MCB_SEG
+.c_lp:
+    cmp bx, [ds:LS_BRIDGE_MCB_SEG]
+    jae .u_start
+    mov es, bx
+    cmp [es:MCB_OWNER], dx
+    jne .c_nx
+    mov word [es:MCB_OWNER], MCB_OWNER_FREE
+    mov dword [es:MCB_NAME], 0
+    mov dword [es:MCB_NAME + 4], 0
+.c_nx:
+    cmp byte [es:MCB_TYPE], MCB_SIG_END
+    je .u_start
+    mov ax, [es:MCB_SIZE]
+    inc ax
+    add bx, ax
+    jmp .c_lp
+
+.u_start:
+    mov bx, [ds:LS_FIRST_UMB_SEG]
+    test bx, bx
+    jz .coalesce
+.u_lp:
+    mov es, bx
+    cmp [es:MCB_OWNER], dx
+    jne .u_nx
+    mov word [es:MCB_OWNER], MCB_OWNER_FREE
+    mov dword [es:MCB_NAME], 0
+    mov dword [es:MCB_NAME + 4], 0
+.u_nx:
+    cmp byte [es:MCB_TYPE], MCB_SIG_END
+    je .coalesce
+    mov ax, [es:MCB_SIZE]
+    inc ax
+    add bx, ax
+    jmp .u_lp
+
+.coalesce:
+    call mcb_coalesce_all
+    pop es
+    pop ds
+    pop bx
+    pop ax
+    ret
+
+; =============================================================================
+; Process Handle Table (JFT inside PSP+0x18) <-> Global SFT Helpers
+; =============================================================================
+psp_init_jft:
+    ; ES = PSP segment
+    push ax
+    push cx
+    push di
+    mov di, 0x0018
+    mov cx, 20
+    mov al, 0xFF
+    rep stosb
+    ; Standard handles 0,1,2 -> SFT 0 (CON), 3 -> SFT 1 (AUX), 4 -> SFT 2 (PRN)
+    mov byte [es:0x0018 + 0], 0
+    mov byte [es:0x0018 + 1], 0
+    mov byte [es:0x0018 + 2], 0
+    mov byte [es:0x0018 + 3], 1
+    mov byte [es:0x0018 + 4], 2
+    mov word [es:0x0032], 20
+    mov word [es:0x0034], 0x0018
+    mov [es:0x0036], es
+    pop di
+    pop cx
+    pop ax
+    ret
+
+jft_get_sft_off:
+    ; BX = user handle -> Out: CF=0, SI = byte offset in [sft_seg] (index * 32); CF=1 bad handle
+    cmp bx, 20
+    jae .bad
+    push ds
+    push ax
+    mov ax, LOW_STUB_SEG
+    mov ds, ax
+    mov ds, [ds:LS_CUR_PSP]
+    mov al, [ds:0x0018 + bx]
+    cmp al, 0xFF
+    je .bad_pop
+    cmp al, MAX_SFT_ENTRIES
+    jae .bad_pop
+    movzx si, al
+    shl si, 5                   ; * 32
+    pop ax
+    pop ds
+    clc
+    ret
+.bad_pop:
+    pop ax
+    pop ds
+.bad:
+    stc
+    ret
+
+jft_alloc_handle:
+    ; Allocates free user handle (0..19) & free SFT slot (4..MAX_SFT_ENTRIES-1)
+    ; Out: CF=0 -> BX = handle, SI = SFT byte offset, AL = SFT index
+    push cx
+    push di
+    push ds
+    push es
+    mov ax, LOW_STUB_SEG
+    mov ds, ax
+    mov ds, [ds:LS_CUR_PSP]
+    xor bx, bx
+.find_jft:
+    cmp bx, 20
+    jae .full
+    cmp byte [ds:0x0018 + bx], 0xFF
+    je .got_jft
+    inc bx
+    jmp .find_jft
+
+.got_jft:
+    mov es, [cs:sft_seg]
+    mov cx, 4                   ; Slots 0..3 reserved for CON/AUX/PRN/NUL
+.find_sft:
+    cmp cx, MAX_SFT_ENTRIES
+    jae .full
+    mov si, cx
+    shl si, 5
+    cmp word [es:si + SFT_REF_COUNT], 0
+    je .got_sft
+    inc cx
+    jmp .find_sft
+
+.got_sft:
+    ; Zero SFT slot
+    push di
+    push cx
+    mov di, si
+    mov cx, 16
+    xor ax, ax
+    rep stosw
+    pop cx
+    pop di
+    mov word [es:si + SFT_REF_COUNT], 1
+    mov [ds:0x0018 + bx], cl
+    mov al, cl
+    pop es
+    pop ds
+    pop di
+    pop cx
+    clc
+    ret
+
+.full:
+    pop es
+    pop ds
+    pop di
+    pop cx
+    stc
+    ret
+
+sft_close_handle:
+    ; BX = user handle in LS_CUR_PSP
+    cmp bx, 20
+    jae .bad
+    push ax
+    push si
+    push ds
+    push es
+    mov ax, LOW_STUB_SEG
+    mov ds, ax
+    mov ds, [ds:LS_CUR_PSP]
+    mov al, [ds:0x0018 + bx]
+    cmp al, 0xFF
+    je .bad_p
+    mov byte [ds:0x0018 + bx], 0xFF
+    movzx si, al
+    shl si, 5
+    mov es, [cs:sft_seg]
+    cmp word [es:si + SFT_REF_COUNT], 0
+    je .ok_p
+    cmp word [es:si + SFT_REF_COUNT], 1
+    ja .dec_only
+    call fat_sft_commit_dir
+.dec_only:
+    dec word [es:si + SFT_REF_COUNT]
+.ok_p:
+    pop es
+    pop ds
+    pop si
+    pop ax
+    clc
+    ret
+.bad_p:
+    pop es
+    pop ds
+    pop si
+    pop ax
+.bad:
+    stc
+    ret
+
+psp_close_all_handles:
+    ; Closes handles 5..19 (and any redirected 0..4 >= SFT 4) for LS_CUR_PSP
+    push bx
+    mov bx, 0
+.lp:
+    push ds
+    push ax
+    mov ax, LOW_STUB_SEG
+    mov ds, ax
+    mov ds, [ds:LS_CUR_PSP]
+    mov al, [ds:0x0018 + bx]
+    pop ax
+    pop ds
+    cmp bx, 5
+    jae .do_cls
+    ; For 0..4, only close if redirected to a disk/extra SFT (>=4)
+    push ds
+    push ax
+    mov ax, LOW_STUB_SEG
+    mov ds, ax
+    mov ds, [ds:LS_CUR_PSP]
+    cmp byte [ds:0x0018 + bx], 4
+    pop ax
+    pop ds
+    jb .nx
+.do_cls:
+    call sft_close_handle
+.nx:
+    inc bx
+    cmp bx, 20
+    jb .lp
+    pop bx
+    ret
+
+; =============================================================================
+; INT 20h / INT 27h / INT 28h / INT 29h / INT 23h / INT 24h / INT 2Fh Handlers
+; =============================================================================
+hma_int28_handler:
+    iret
+
+hma_int23_default:
+    clc
+    iret
+
+hma_int24_default:
+    mov al, 3                   ; Fail system call cleanly (no hang)
+    iret
+
+hma_int29_handler:
+    call con_putc
+    iret
+
+hma_int20_handler:
+    xor ax, ax                  ; Equivalent to INT 21h AH=00h
+    jmp hma_int21_handler
+
+hma_int27_handler:
+    ; DX = byte offset in CS to keep resident -> convert to paragraphs
+    add dx, 15
+    shr dx, 4
+    mov ax, 0x3100
+    jmp hma_int21_handler
+
+; --- INT 2Fh Multiplex Interrupt (CD-ROM 15xxh, XMS 3.0, DPMI 0.9, HMA, Idle) ---
+hma_int2f_handler:
+    cmp ah, 0x15
+    je near iso_int2f_15_handler
+    cmp ax, 0x4300
+    je .xms_chk
+    cmp ax, 0x4310
+    je .xms_ent
+    cmp ax, 0x1687
+    je .dpmi_chk
+    cmp ax, 0x1680
+    je .idle_slice
+    cmp ax, 0x4A01
+    je .hma_query
+    cmp ax, 0x4A02
+    je .hma_alloc
+    iret
+
+.xms_chk:
+    mov al, 0x80                ; XMS 3.0 installed!
+    iret
+
+.xms_ent:
+    mov bx, LOW_STUB_SEG
+    mov es, bx
+    mov bx, LS_XMS_ENTRY_OFF    ; 0061:0100
+    iret
+
+.dpmi_chk:
+    push ds
+    mov bx, LOW_STUB_SEG
+    mov ds, bx
+    mov bl, [ds:LS_DPMI_ENABLED]        ; 0=OFF, 1=ON, 2=AUTO
+    pop ds
+    test bl, bl
+    jz .dpmi_off
+    cmp bl, 2
+    jne .dpmi_adv
+    cmp byte [cs:dpmi_auto_suppress], 0
+    jne .dpmi_off                       ; AUTO: self-extending EXE active -> bare-metal XMS!
+.dpmi_adv:
+    xor ax, ax                  ; 0000h = DPMI installed!
+    mov bx, 0x0001              ; Bit 0 = 32-bit programs supported!
+    mov cl, 0x04                ; 80486+ processor
+    mov dx, 0x005A              ; DPMI v0.90 (DH=0, DL=90)
+    xor si, si                  ; 0 paragraphs of conventional private data needed!
+    mov di, LOW_STUB_SEG
+    mov es, di
+    mov di, LS_DPMI_SWITCH_OFF  ; 0061:0120 mode-switch entry point!
+.dpmi_off:
+    iret
+
+.idle_slice:
+    xor al, al
+    iret
+
+.hma_query:
+    ; Return free HMA bytes in BX and pointer FFFF:DI
+    mov di, [cs:hma_free_ptr]
+    mov bx, 0xFFF0
+    sub bx, di
+    jae .hq_ok
+    xor bx, bx
+    mov di, 0xFFFF
+.hq_ok:
+    mov ax, HMA_SEG
+    mov es, ax
+    iret
+
+.hma_alloc:
+    ; BX = bytes requested in HMA -> ES:DI
+    mov di, [cs:hma_free_ptr]
+    mov ax, 0xFFF0
+    sub ax, di
+    cmp ax, bx
+    jb .ha_fail
+    add bx, 15
+    and bx, 0xFFF0
+    add [cs:hma_free_ptr], bx
+    mov ax, HMA_SEG
+    mov es, ax
+    iret
+.ha_fail:
+    mov di, 0xFFFF
+    mov ax, di
+    mov es, ax
+    xor bx, bx
+    iret
+
+; =============================================================================
+; Main MS-DOS 6.22 INT 21h Dispatcher
+; =============================================================================
+hma_int21_handler:
+    sti
+    push es
+    push ds
+    push di
+    push si
+    push dx
+    push cx
+    push bx
+    push ax
+    push bp
+    mov bp, sp
+
+    ; Increment InDOS flag & clear caller Carry Flag by default
+    push ax
+    mov ax, LOW_STUB_SEG
+    mov ds, ax
+    inc byte [ds:LS_INDOS_FLAG]
+    and byte [ss:bp + FR_FLAGS], 0xFE
+    pop ax
+    mov ds, [ss:bp + FR_DS]
+
+    ; Dispatch on AH
+    cmp ah, 0x00
+    je near .fn_00_term
+    cmp ah, 0x01
+    je near .fn_01_getc_echo
+    cmp ah, 0x02
+    je near .fn_02_putc
+    cmp ah, 0x06
+    je near .fn_06_direct_con
+    cmp ah, 0x07
+    je near .fn_07_getc
+    cmp ah, 0x08
+    je near .fn_07_getc
+    cmp ah, 0x09
+    je near .fn_09_print_str
+    cmp ah, 0x0A
+    je near .fn_0a_buf_input
+    cmp ah, 0x0B
+    je near .fn_0b_kb_stat
+    cmp ah, 0x0C
+    je near .fn_0c_flush_in
+    cmp ah, 0x0D
+    je near .fn_0d_disk_reset
+    cmp ah, 0x0E
+    je near .fn_0e_set_drv
+    cmp ah, 0x19
+    je near .fn_19_get_drv
+    cmp ah, 0x1A
+    je near .fn_1a_set_dta
+    cmp ah, 0x25
+    je near .fn_25_set_vec
+    cmp ah, 0x29
+    je near .fn_29_parse_fcb
+    cmp ah, 0x2A
+    je near .fn_2a_get_date
+    cmp ah, 0x2B
+    je near .fn_2b_set_date
+    cmp ah, 0x2C
+    je near .fn_2c_get_time
+    cmp ah, 0x2D
+    je near .fn_2b_set_date
+    cmp ah, 0x2F
+    je near .fn_2f_get_dta
+    cmp ah, 0x30
+    je near .fn_30_get_ver
+    cmp ah, 0x31
+    je near .fn_31_tsr
+    cmp ah, 0x33
+    je near .fn_33_ext_ctrl
+    cmp ah, 0x34
+    je near .fn_34_indos
+    cmp ah, 0x35
+    je near .fn_35_get_vec
+    cmp ah, 0x36
+    je near .fn_36_disk_free
+    cmp ah, 0x38
+    je near .fn_38_country
+    cmp ah, 0x39
+    je near .fn_39_mkdir
+    cmp ah, 0x3A
+    je near .fn_3a_rmdir
+    cmp ah, 0x3B
+    je near .fn_3b_chdir
+    cmp ah, 0x3C
+    je near .fn_3c_create
+    cmp ah, 0x3D
+    je near .fn_3d_open
+    cmp ah, 0x3E
+    je near .fn_3e_close
+    cmp ah, 0x3F
+    je near .fn_3f_read
+    cmp ah, 0x40
+    je near .fn_40_write
+    cmp ah, 0x41
+    je near .fn_41_unlink
+    cmp ah, 0x42
+    je near .fn_42_lseek
+    cmp ah, 0x43
+    je near .fn_43_chmod
+    cmp ah, 0x44
+    je near .fn_44_ioctl
+    cmp ah, 0x45
+    je near .fn_45_dup
+    cmp ah, 0x46
+    je near .fn_46_dup2
+    cmp ah, 0x47
+    je near .fn_47_getcwd
+    cmp ah, 0x48
+    je near .fn_48_alloc
+    cmp ah, 0x49
+    je near .fn_49_free
+    cmp ah, 0x4A
+    je near .fn_4a_resize
+    cmp ah, 0x4B
+    je near .fn_4b_exec
+    cmp ah, 0x4C
+    je near .fn_4c_exit
+    cmp ah, 0x4D
+    je near .fn_4d_wait_rc
+    cmp ah, 0x4E
+    je near .fn_4e_findfirst
+    cmp ah, 0x4F
+    je near .fn_4f_findnext
+    cmp ah, 0x50
+    je near .fn_50_set_psp
+    cmp ah, 0x51
+    je near .fn_51_get_psp
+    cmp ah, 0x52
+    je near .fn_52_sysvars
+    cmp ah, 0x56
+    je near .fn_56_rename
+    cmp ah, 0x57
+    je near .fn_57_ftime
+    cmp ah, 0x58
+    je near .fn_58_mem_strat
+    cmp ah, 0x5B
+    je near .fn_3c_create
+    cmp ah, 0x62
+    je near .fn_51_get_psp
+    cmp ah, 0x67
+    je near .fn_67_handles
+    cmp ah, 0x68
+    je near .fn_68_commit
+    cmp ah, 0x6C
+    je near .fn_6c_ext_open
+
+    ; Unknown / minor DOS function: return AL=0
+    mov byte [ss:bp + FR_AX], 0
+    jmp .exit_ok
+
+.exit_err:
+    mov [ss:bp + FR_AX], ax
+    or byte [ss:bp + FR_FLAGS], 0x01
+.exit_ok:
+    mov ax, LOW_STUB_SEG
+    mov ds, ax
+    dec byte [ds:LS_INDOS_FLAG]
+    pop bp
+    pop ax
+    pop bx
+    pop cx
+    pop dx
+    pop si
+    pop di
+    pop ds
+    pop es
+    iret
+
+; --- Console Functions ---
+.fn_01_getc_echo:
+    call con_getc
+    call con_putc
+    mov [ss:bp + FR_AX], al
+    jmp .exit_ok
+
+.fn_02_putc:
+    mov al, dl
+    call stdout_putc
+    mov [ss:bp + FR_AX], al
+    jmp .exit_ok
+
+.fn_06_direct_con:
+    cmp dl, 0xFF
+    je .fn_06_in
+    mov al, dl
+    call con_putc
+    mov [ss:bp + FR_AX], al
+    jmp .exit_ok
+.fn_06_in:
+    call con_check_key
+    jz .fn_06_none
+    call con_getc
+    mov [ss:bp + FR_AX], al
+    and byte [ss:bp + FR_FLAGS], ~0x40  ; ZF = 0 (char available)
+    jmp .exit_ok
+.fn_06_none:
+    mov byte [ss:bp + FR_AX], 0
+    or byte [ss:bp + FR_FLAGS], 0x40    ; ZF = 1 (no char)
+    jmp .exit_ok
+
+.fn_07_getc:
+    call con_getc
+    mov [ss:bp + FR_AX], al
+    jmp .exit_ok
+
+.fn_09_print_str:
+    mov si, dx
+.p9_lp:
+    lodsb
+    cmp al, '$'
+    je .p9_done
+    call stdout_putc
+    jmp .p9_lp
+.p9_done:
+    mov byte [ss:bp + FR_AX], '$'
+    jmp .exit_ok
+
+.fn_0a_buf_input:
+    mov si, dx
+    mov cl, [ds:si]             ; Max chars (including CR)
+    cmp cl, 1
+    jbe .exit_ok
+    dec cl                      ; Max non-CR chars
+    xor ch, ch                  ; Current count
+    lea di, [si + 2]
+.in_lp:
+    call con_getc
+    cmp al, 0x0D
+    je .in_cr
+    cmp al, 0x08
+    je .in_bs
+    cmp al, 0x7F
+    je .in_bs
+    cmp al, 0x20
+    jb .in_lp
+    cmp ch, cl
+    jae .in_lp
+    mov [ds:di], al
+    inc di
+    inc ch
+    call con_putc
+    jmp .in_lp
+.in_bs:
+    test ch, ch
+    jz .in_lp
+    dec di
+    dec ch
+    mov al, 8
+    call con_putc
+    mov al, ' '
+    call con_putc
+    mov al, 8
+    call con_putc
+    jmp .in_lp
+.in_cr:
+    mov byte [ds:di], 0x0D
+    mov [ds:si + 1], ch
+    mov al, 0x0D
+    call con_putc
+    jmp .exit_ok
+
+.fn_0b_kb_stat:
+    call con_check_key
+    mov al, 0x00
+    jz .kb_st_out
+    mov al, 0xFF
+.kb_st_out:
+    mov [ss:bp + FR_AX], al
+    jmp .exit_ok
+
+.fn_0c_flush_in:
+    mov byte [cs:pending_ext_key], 0
+.fl_lp:
+    mov ah, 0x01
+    call LOW_STUB_SEG:LS_CALL_INT16
+    jz .fl_done
+    xor ah, ah
+    call LOW_STUB_SEG:LS_CALL_INT16
+    jmp .fl_lp
+.fl_done:
+    mov al, [ss:bp + FR_AX]
+    cmp al, 0x01
+    je .fn_01_getc_echo
+    cmp al, 0x06
+    je .fn_06_direct_con
+    cmp al, 0x07
+    je .fn_07_getc
+    cmp al, 0x08
+    je .fn_07_getc
+    cmp al, 0x0A
+    je .fn_0a_buf_input
+    jmp .exit_ok
+
+; --- Drive / System State Functions ---
+.fn_0d_disk_reset:
+    call fat_disk_reset
+    jmp .exit_ok
+
+.fn_0e_set_drv:
+    mov al, dl
+    call fat_select_volume
+    jc .drv_ret
+    mov ax, LOW_STUB_SEG
+    mov ds, ax
+    mov [ds:LS_CUR_DRIVE], dl
+.drv_ret:
+    mov byte [ss:bp + FR_AX], 26
+    jmp .exit_ok
+
+.fn_19_get_drv:
+    mov ax, LOW_STUB_SEG
+    mov ds, ax
+    mov al, [ds:LS_CUR_DRIVE]
+    mov [ss:bp + FR_AX], al
+    jmp .exit_ok
+
+.fn_1a_set_dta:
+    mov ax, LOW_STUB_SEG
+    mov es, ax
+    mov [es:LS_CUR_DTA_OFF], dx
+    mov [es:LS_CUR_DTA_SEG], ds
+    jmp .exit_ok
+
+.fn_2f_get_dta:
+    mov ax, LOW_STUB_SEG
+    mov ds, ax
+    mov bx, [ds:LS_CUR_DTA_OFF]
+    mov ax, [ds:LS_CUR_DTA_SEG]
+    mov [ss:bp + FR_BX], bx
+    mov [ss:bp + FR_ES], ax
+    jmp .exit_ok
+
+.fn_25_set_vec:
+    xor bx, bx
+    mov es, bx
+    movzx bx, al
+    shl bx, 2
+    cli
+    mov [es:bx + 0], dx
+    mov [es:bx + 2], ds
+    sti
+    jmp .exit_ok
+
+.fn_35_get_vec:
+    xor bx, bx
+    mov es, bx
+    movzx bx, al
+    shl bx, 2
+    mov ax, [es:bx + 0]
+    mov cx, [es:bx + 2]
+    mov [ss:bp + FR_BX], ax
+    mov [ss:bp + FR_ES], cx
+    jmp .exit_ok
+
+.fn_29_parse_fcb:
+    ; Minimal FCB filename parser for legacy DOS apps
+    mov es, [ss:bp + FR_ES]
+    mov byte [es:di], 0
+    push di
+    inc di
+    mov cx, 11
+    mov al, ' '
+    rep stosb
+    pop di
+    mov byte [ss:bp + FR_AX], 0
+    jmp .exit_ok
+
+.fn_2a_get_date:
+    ; Query RTC date via INT 1Ah AH=04h (BCD -> binary), fallback 1994-06-22
+    mov ah, 0x04
+    call LOW_STUB_SEG:LS_CALL_INT1A
+    jc .def_date
+    mov al, ch
+    call bcd_to_bin
+    mov bl, 100
+    mul bl
+    mov bx, ax
+    mov al, cl
+    call bcd_to_bin
+    xor ah, ah
+    add bx, ax                  ; BX = year (e.g. 2026)
+    mov al, dh
+    call bcd_to_bin
+    mov dh, al                  ; DH = month
+    mov al, dl
+    call bcd_to_bin
+    mov dl, al                  ; DL = day
+    mov [ss:bp + FR_CX], bx
+    mov [ss:bp + FR_DX], dx
+    mov byte [ss:bp + FR_AX], 1 ; Day of week
+    jmp .exit_ok
+.def_date:
+    mov word [ss:bp + FR_CX], 1994
+    mov word [ss:bp + FR_DX], 0x0616
+    mov byte [ss:bp + FR_AX], 3
+    jmp .exit_ok
+
+.fn_2b_set_date:
+    mov byte [ss:bp + FR_AX], 0
+    jmp .exit_ok
+
+.fn_2c_get_time:
+    ; Read BIOS 18.2 Hz tick counter at 0040:006C for smooth sub-second遊戲/game timing!
+    push es
+    xor ax, ax
+    mov es, ax
+    mov eax, [es:0x046C]        ; Ticks since midnight (~18.2065 ticks/sec)
+    pop es
+    ; Approximate centiseconds = (ticks * 100 / 18) % 100, seconds, minutes, hours
+    xor edx, edx
+    mov ecx, 65543              ; Ticks per hour (~18.2065 * 3600)
+    div ecx
+    mov ch, al                  ; CH = hours
+    mov eax, edx
+    xor edx, edx
+    mov ebx, 1092               ; Ticks per minute
+    div ebx
+    mov cl, al                  ; CL = minutes
+    mov eax, edx
+    imul eax, 100
+    xor edx, edx
+    mov ebx, 1821
+    div ebx                     ; EAX = seconds (0..59), EDX = rem
+    mov dh, al                  ; DH = seconds
+    mov eax, edx
+    imul eax, 100
+    xor edx, edx
+    div ebx
+    mov dl, al                  ; DL = hundredths (0..99)
+    mov [ss:bp + FR_CX], cx
+    mov [ss:bp + FR_DX], dx
+    jmp .exit_ok
+
+.fn_30_get_ver:
+    mov ax, LOW_STUB_SEG
+    mov ds, ax
+    mov al, [ds:LS_SETVER_MAJOR]
+    mov ah, [ds:LS_SETVER_MINOR]
+    mov [ss:bp + FR_AX], ax
+    mov word [ss:bp + FR_BX], (DOS_OEM_ID << 8)
+    mov word [ss:bp + FR_CX], 0
+    jmp .exit_ok
+
+.fn_33_ext_ctrl:
+    mov ax, LOW_STUB_SEG
+    mov ds, ax
+    mov al, [ss:bp + FR_AX]
+    cmp al, 0x00
+    je .ctrl_get
+    cmp al, 0x01
+    je .ctrl_set
+    cmp al, 0x05
+    je .boot_drv
+    cmp al, 0x06
+    je .true_ver
+    jmp .exit_ok
+.ctrl_get:
+    mov dl, [ds:LS_CTRL_BREAK]
+    mov [ss:bp + FR_DX], dl
+    jmp .exit_ok
+.ctrl_set:
+    mov [ds:LS_CTRL_BREAK], dl
+    jmp .exit_ok
+.boot_drv:
+    mov dl, [ds:LS_CUR_DRIVE]
+    inc dl                      ; 1=A:, 3=C:
+    mov [ss:bp + FR_DX], dl
+    jmp .exit_ok
+.true_ver:
+    ; MS-DOS 6.22 True Version + DH=10h (DOS running in HMA!)
+    mov word [ss:bp + FR_BX], (DOS_VER_MINOR << 8) | DOS_VER_MAJOR
+    mov word [ss:bp + FR_DX], 0x1000
+    jmp .exit_ok
+
+.fn_34_indos:
+    mov word [ss:bp + FR_ES], LOW_STUB_SEG
+    mov word [ss:bp + FR_BX], LS_INDOS_FLAG
+    jmp .exit_ok
+
+.fn_38_country:
+    cmp dx, 0xFFFF
+    je .exit_ok
+    mov di, dx
+    push ds
+    pop es
+    xor ax, ax
+    mov cx, 17
+    rep stosw
+    mov di, dx
+    mov byte [es:di + 2], '$'
+    mov byte [es:di + 7], ','
+    mov byte [es:di + 9], '.'
+    mov byte [es:di + 11], '-'
+    mov byte [es:di + 13], ':'
+    mov word [ss:bp + FR_BX], 1
+    jmp .exit_ok
+
+.fn_50_set_psp:
+    mov ax, LOW_STUB_SEG
+    mov ds, ax
+    mov [ds:LS_CUR_PSP], bx
+    jmp .exit_ok
+
+.fn_51_get_psp:
+    mov ax, LOW_STUB_SEG
+    mov ds, ax
+    mov bx, [ds:LS_CUR_PSP]
+    mov [ss:bp + FR_BX], bx
+    jmp .exit_ok
+
+.fn_52_sysvars:
+    mov word [ss:bp + FR_ES], LOW_STUB_SEG
+    mov word [ss:bp + FR_BX], LS_SYSVARS
+    jmp .exit_ok
+
+.fn_67_handles:
+    jmp .exit_ok
+
+; --- Memory Allocation Functions (48h, 49h, 4Ah, 58h) ---
+.fn_48_alloc:
+    mov ax, LOW_STUB_SEG
+    mov ds, ax
+    mov dx, [ds:LS_CUR_PSP]
+    mov cx, bx
+    call dos_alloc_mem
+    jc .alloc_48_err
+    mov [ss:bp + FR_AX], ax
+    jmp .exit_ok
+.alloc_48_err:
+    mov [ss:bp + FR_BX], bx
+    mov ax, ERR_INSUFFICIENT_MEM
+    jmp .exit_err
+
+.fn_49_free:
+    mov ax, [ss:bp + FR_ES]
+    cmp ax, FIRST_USER_MCB_SEG
+    jb .bad_mcb_49
+    dec ax
+    mov es, ax
+    cmp byte [es:MCB_TYPE], MCB_SIG_CONT
+    je .ok_49
+    cmp byte [es:MCB_TYPE], MCB_SIG_END
+    jne .bad_mcb_49
+.ok_49:
+    mov word [es:MCB_OWNER], MCB_OWNER_FREE
+    mov dword [es:MCB_NAME], 0
+    mov dword [es:MCB_NAME + 4], 0
+    call mcb_coalesce_all
+    jmp .exit_ok
+.bad_mcb_49:
+    mov ax, ERR_INVALID_BLOCK
+    jmp .exit_err
+
+.fn_4a_resize:
+    ; ES = payload segment, BX = new size in paragraphs
+    mov ax, [ss:bp + FR_ES]
+    cmp ax, FIRST_USER_MCB_SEG
+    jb .bad_mcb_49
+    dec ax
+    mov es, ax
+    cmp byte [es:MCB_TYPE], MCB_SIG_CONT
+    je .chk_4a
+    cmp byte [es:MCB_TYPE], MCB_SIG_END
+    jne .bad_mcb_49
+.chk_4a:
+    ; First merge with next MCB if next MCB is FREE and not bridge!
+    push ds
+    mov cx, LOW_STUB_SEG
+    mov ds, cx
+    cmp byte [es:MCB_TYPE], MCB_SIG_END
+    je .now_size_4a
+    mov cx, [es:MCB_SIZE]
+    inc cx
+    add cx, ax
+    cmp cx, [ds:LS_BRIDGE_MCB_SEG]
+    je .now_size_4a
+    push es
+    mov es, cx
+    cmp word [es:MCB_OWNER], MCB_OWNER_FREE
+    mov dl, [es:MCB_TYPE]
+    mov si, [es:MCB_SIZE]
+    pop es
+    jne .now_size_4a
+    inc si
+    add [es:MCB_SIZE], si
+    mov [es:MCB_TYPE], dl
+
+.now_size_4a:
+    pop ds
+    mov cx, [es:MCB_SIZE]
+    cmp bx, cx
+    ja .too_big_4a
+    mov dx, cx
+    sub dx, bx
+    cmp dx, 2
+    jb .fit_exact_4a
+    ; Split tail into free MCB!
+    dec dx
+    mov si, ax
+    inc si
+    add si, bx
+    mov cl, [es:MCB_TYPE]
+    mov [es:MCB_SIZE], bx
+    mov byte [es:MCB_TYPE], MCB_SIG_CONT
+    mov es, si
+    mov [es:MCB_TYPE], cl
+    mov word [es:MCB_OWNER], MCB_OWNER_FREE
+    mov [es:MCB_SIZE], dx
+    mov dword [es:MCB_NAME], 0
+    mov dword [es:MCB_NAME + 4], 0
+    call mcb_coalesce_all
+.fit_exact_4a:
+    jmp .exit_ok
+.too_big_4a:
+    mov [ss:bp + FR_BX], cx
+    call mcb_coalesce_all
+    mov ax, ERR_INSUFFICIENT_MEM
+    jmp .exit_err
+
+.fn_58_mem_strat:
+    mov ax, LOW_STUB_SEG
+    mov ds, ax
+    mov al, [ss:bp + FR_AX]
+    cmp al, 0x00
+    je .s58_get_st
+    cmp al, 0x01
+    je .s58_set_st
+    cmp al, 0x02
+    je .s58_get_umb
+    cmp al, 0x03
+    je .s58_set_umb
+    mov ax, ERR_INVALID_FUNC
+    jmp .exit_err
+.s58_get_st:
+    movzx ax, byte [ds:LS_ALLOC_STRAT]
+    mov [ss:bp + FR_AX], ax
+    jmp .exit_ok
+.s58_set_st:
+    mov [ds:LS_ALLOC_STRAT], bl
+    jmp .exit_ok
+.s58_get_umb:
+    movzx ax, byte [ds:LS_UMB_LINK_STATE]
+    mov [ss:bp + FR_AX], ax
+    jmp .exit_ok
+.s58_set_umb:
+    cmp word [ds:LS_FIRST_UMB_SEG], 0
+    je .s58_no_umb
+    mov al, bl
+    call mcb_set_umb_link
+    jmp .exit_ok
+.s58_no_umb:
+    mov ax, ERR_INVALID_FUNC
+    jmp .exit_err
+
+; --- Disk & Filesystem Functions ---
+.fn_36_disk_free:
+    ; DL = drive (0=default, 1=A:, 3=C:). Scan FAT12/FAT16 table for free clusters!
+    mov al, dl
+    test al, al
+    jnz .df_explicit
+    push ds
+    mov bx, LOW_STUB_SEG
+    mov ds, bx
+    mov al, [ds:LS_CUR_DRIVE]
+    pop ds
+    jmp .df_sel
+.df_explicit:
+    dec al
+.df_sel:
+    call fat_select_volume
+    jnc .df_vol_ok
+    mov word [ss:bp + FR_AX], 0xFFFF
+    jmp .exit_ok
+.df_vol_ok:
+    cmp byte [cs:active_vol_idx], 3
+    jne .df_fat
+    mov word [ss:bp + FR_AX], 4         ; 4 * 512 = 2048 bytes/block
+    mov word [ss:bp + FR_BX], 0         ; 0 free blocks on read-only CD-ROM!
+    mov word [ss:bp + FR_CX], 512
+    mov eax, [cs:iso_total_blocks]
+    cmp eax, 0xFFFF
+    jbe .df_cd_dx
+    mov eax, 0xFFFF
+.df_cd_dx:
+    mov [ss:bp + FR_DX], ax
+    jmp .exit_ok
+.df_fat:
+    push es
+    xor bx, bx
+    mov cx, [cs:total_clusters]
+    mov dx, 2
+.df_lp:
+    mov ax, dx
+    call fat_get_next_cluster
+    test ax, ax
+    jnz .df_nx
+    inc bx
+.df_nx:
+    inc dx
+    loop .df_lp
+    pop es
+    movzx ax, byte [cs:bpb_sec_per_clus]
+    mov [ss:bp + FR_AX], ax
+    mov [ss:bp + FR_BX], bx
+    mov word [ss:bp + FR_CX], 512
+    mov ax, [cs:total_clusters]
+    mov [ss:bp + FR_DX], ax
+    jmp .exit_ok
+
+.fn_39_mkdir:
+    mov word [cs:dir_start_idx], 0
+    mov byte [cs:dir_want_vol], 0
+    call fat_resolve_parent
+    jc near .exit_err
+    cmp byte [cs:active_vol_idx], 3
+    je near .acc_denied
+    cmp byte [cs:path_is_root], 1
+    je .acc_denied
+    mov di, ax                  ; DI = parent dir cluster
+    mov si, fat_name11
+    call fat_find_in_dir
+    jnc .acc_denied             ; Already exists!
+    call fat_alloc_cluster
+    jc .acc_denied
+    mov cx, ax                  ; CX = new subdir cluster
+    ; Zero all sectors of new subdir cluster & write '.' and '..' entries!
+    push es
+    mov es, [cs:fat_buf_seg]
+    push di
+    mov di, DBUF_DATA_OFF
+    push cx
+    mov cx, 256
+    xor ax, ax
+    rep stosw
+    pop cx
+    pop di
+    ; '.' entry at DBUF_DATA_OFF + 0, '..' at DBUF_DATA_OFF + 32
+    push di
+    mov di, DBUF_DATA_OFF
+    mov al, ' '
+    push cx
+    mov cx, 11
+    rep stosb
+    mov di, DBUF_DATA_OFF + 32
+    mov cx, 11
+    rep stosb
+    pop cx
+    pop di
+    mov byte [es:DBUF_DATA_OFF + 0], '.'
+    mov byte [es:DBUF_DATA_OFF + 11], ATTR_DIRECTORY
+    mov [es:DBUF_DATA_OFF + 26], cx
+    mov word [es:DBUF_DATA_OFF + 32], '..'
+    mov byte [es:DBUF_DATA_OFF + 32 + 11], ATTR_DIRECTORY
+    mov [es:DBUF_DATA_OFF + 32 + 26], di
+
+    mov ax, cx
+    call fat_cluster_to_lba
+    mov bx, DBUF_DATA_OFF
+    call disk_write_sector
+    ; Zero remaining sectors in cluster
+    push di
+    mov di, DBUF_DATA_OFF
+    mov word [es:di], 0
+    mov byte [es:di + 11], 0
+    mov word [es:di + 26], 0
+    mov word [es:di + 32], 0
+    mov byte [es:di + 32 + 11], 0
+    mov word [es:di + 32 + 26], 0
+    pop di
+    push cx
+    movzx cx, byte [cs:bpb_sec_per_clus]
+    dec cx
+    jz .mk_link_parent
+.mk_z:
+    inc eax
+    call disk_write_sector
+    loop .mk_z
+.mk_link_parent:
+    pop cx
+    pop es
+    ; Allocate directory entry in parent DI
+    mov ax, di
+    call fat_alloc_dir_entry
+    jc .acc_denied
+    push si
+    push di
+    mov si, fat_name11
+    mov di, bx
+    push cx
+    mov cx, 11
+.mk_cp:
+    mov al, [cs:si]
+    mov [es:di], al
+    inc si
+    inc di
+    loop .mk_cp
+    pop cx
+    pop di
+    pop si
+    mov byte [es:bx + 11], ATTR_DIRECTORY
+    mov word [es:bx + 22], 0x32C0
+    mov word [es:bx + 24], 0x1CD6
+    mov [es:bx + 26], cx
+    mov dword [es:bx + 28], 0
+    mov eax, [cs:found_dir_lba]
+    mov bx, DBUF_DIR_OFF
+    call disk_write_sector
+    jmp .exit_ok
+
+.acc_denied:
+    mov ax, ERR_ACCESS_DENIED
+    jmp .exit_err
+
+.fn_3a_rmdir:
+    mov word [cs:dir_start_idx], 0
+    mov byte [cs:dir_want_vol], 0
+    call fat_resolve_parent
+    jc near .exit_err
+    cmp byte [cs:active_vol_idx], 3
+    je .acc_denied
+    cmp byte [cs:path_is_root], 1
+    je .acc_denied
+    mov si, fat_name11
+    call fat_find_in_dir
+    jc .file_nf
+    test byte [es:bx + 11], ATTR_DIRECTORY
+    jz .acc_denied
+    mov ax, [es:bx + 26]
+    cmp ax, [cs:cur_dir_cluster]
+    je .acc_denied
+    mov byte [es:bx], 0xE5
+    push ax
+    mov eax, [cs:found_dir_lba]
+    mov bx, DBUF_DIR_OFF
+    call disk_write_sector
+    pop ax
+    call fat_free_chain
+    jmp .exit_ok
+
+.fn_3b_chdir:
+    mov word [cs:dir_start_idx], 0
+    mov byte [cs:dir_want_vol], 0
+    call fat_resolve_parent
+    jc near .exit_err
+    cmp byte [cs:active_vol_idx], 3
+    je .cd_iso
+    cmp byte [cs:path_is_root], 1
+    jne .cd_sub
+    mov word [cs:cur_dir_cluster], 0
+    call fat_sync_active_to_slot
+    call fat_get_active_cwd_ptr
+    mov byte [cs:bx], 0
+    jmp .exit_ok
+.cd_sub:
+    mov si, fat_name11
+    call fat_find_in_dir
+    jc .path_nf
+    test byte [es:bx + 11], ATTR_DIRECTORY
+    jz .path_nf
+    mov ax, [es:bx + 26]
+    mov [cs:cur_dir_cluster], ax
+    call fat_sync_active_to_slot
+    test ax, ax
+    jnz .cd_upd_str
+    call fat_get_active_cwd_ptr
+    mov byte [cs:bx], 0
+    jmp .exit_ok
+
+.cd_iso:
+    cmp byte [cs:path_is_root], 1
+    jne .cd_iso_sub
+    mov eax, [cs:iso_root_lba]
+    mov [cs:iso_cwd_lba], eax
+    mov eax, [cs:iso_root_len]
+    mov [cs:iso_cwd_len], eax
+    mov byte [cs:vol_cwd_d], 0
+    jmp .exit_ok
+.cd_iso_sub:
+    mov dword [cs:iso_scan_off], 0
+    mov si, fat_name11
+    call iso_find_in_dir
+    jc .path_nf
+    test byte [es:bx + 11], ATTR_DIRECTORY
+    jz .path_nf
+    mov eax, [cs:iso_found_lba]
+    mov [cs:iso_cwd_lba], eax
+    mov edx, [cs:iso_found_size]
+    mov [cs:iso_cwd_len], edx
+    cmp eax, [cs:iso_root_lba]
+    jne .cd_upd_str
+    mov byte [cs:vol_cwd_d], 0
+    jmp .exit_ok
+
+.cd_upd_str:
+    ; Update active volume's CWD display string cleanly
+    call update_cwd_display_str
+    jmp .exit_ok
+.path_nf:
+    mov ax, ERR_PATH_NOT_FOUND
+    jmp .exit_err
+.file_nf:
+    mov ax, ERR_FILE_NOT_FOUND
+    jmp .exit_err
+
+.fn_47_getcwd:
+    ; DS:SI = 64-byte buffer for current directory (no leading '\'), DL = drive (0=def, 1=A:, 3=C:)
+    mov al, dl
+    test al, al
+    jnz .gc_exp
+    push ds
+    mov bx, LOW_STUB_SEG
+    mov ds, bx
+    mov al, [ds:LS_CUR_DRIVE]
+    pop ds
+    jmp .gc_sel
+.gc_exp:
+    dec al
+.gc_sel:
+    call fat_select_volume
+    jnc .gc_vol_ok
+    mov ax, ERR_INVALID_DRIVE
+    jmp .exit_err
+.gc_vol_ok:
+    mov di, si
+    push ds
+    pop es
+    call fat_get_active_cwd_ptr
+    mov si, bx
+.cwd_cp:
+    mov al, [cs:si]
+    mov [es:di], al
+    inc si
+    inc di
+    test al, al
+    jnz .cwd_cp
+    mov word [ss:bp + FR_AX], 0x0100
+    jmp .exit_ok
+
+.fn_6c_ext_open:
+    ; Extended Open/Create (DOS 4.0+):
+    ;   DS:SI = filename, BX = open mode, CX = attributes, DX = action flags:
+    ;     DL low nibble  (if exists)     : 0=fail, 1=open, 2=truncate/replace
+    ;     DL high nibble (if not exists) : 0=fail, 1=create
+    ;   Out: AX = handle, CX = action taken (1=opened, 2=created, 3=replaced)
+    mov al, [ss:bp + FR_BX]             ; Open mode (0=R, 1=W, 2=RW)
+    mov [cs:tmp_open_mode], al
+    mov dx, si                          ; DS:DX = filename (preserve caller's FR_DX!)
+    mov al, [ss:bp + FR_DX]             ; AL = action flags
+    test al, 0x10                       ; Bit 4: create if not exists?
+    jnz .fn_3c_create
+    ; Do NOT create if missing: open existing (or truncate existing if low nibble == 2)
+    and al, 0x0F
+    cmp al, 0x02
+    je .fn_3c_create
+    mov word [ss:bp + FR_CX], 1         ; Action taken = 1 (opened)
+    mov al, [cs:tmp_open_mode]
+    jmp .fn_3d_open_core
+
+.fn_3c_create:
+    ; DS:DX = filename, CX = attributes
+    cmp byte [ss:bp + FR_AX + 1], 0x6C
+    je .c3c_mode_ok
+    mov byte [cs:tmp_open_mode], 2      ; AH=3Ch/5Bh always open Read/Write
+.c3c_mode_ok:
+    call check_char_device_open
+    jnc .char_dev_opened
+    mov word [cs:dir_start_idx], 0
+    mov byte [cs:dir_want_vol], 0
+    call fat_resolve_parent
+    jc near .exit_err
+    cmp byte [cs:active_vol_idx], 3
+    je near .acc_denied
+    cmp byte [cs:path_is_root], 1
+    je .acc_denied
+    mov di, ax                  ; DI = parent dir cluster
+    mov si, fat_name11
+    call fat_find_in_dir
+    jc .create_new_ent
+    ; Existing entry: reject if directory
+    test byte [es:bx + 11], ATTR_DIRECTORY
+    jnz .acc_denied
+    cmp byte [ss:bp + FR_AX + 1], 0x5B  ; AH=5Bh Create New fails if file exists!
+    je .file_exists_5b
+    cmp byte [ss:bp + FR_AX + 1], 0x6C
+    jne .trunc_existing
+    mov al, [ss:bp + FR_DX]
+    and al, 0x0F
+    jz .file_exists_5b                  ; 6Ch action 0x10: fail if exists!
+    cmp al, 0x01
+    jne .c6c_repl
+    mov word [ss:bp + FR_CX], 1         ; 6Ch action 0x11: open existing without truncating!
+    jmp .bind_sft_to_entry
+.c6c_repl:
+    mov word [ss:bp + FR_CX], 3         ; 6Ch action 0x02/0x12: replaced existing
+.trunc_existing:
+    mov ax, [es:bx + 26]
+    mov word [es:bx + 26], 0
+    mov dword [es:bx + 28], 0
+    mov cl, [ss:bp + FR_CX]
+    cmp byte [ss:bp + FR_AX + 1], 0x6C
+    jne .trunc_attr_ok
+    mov cl, 0                           ; FR_CX already updated to action taken; use normal+archive
+.trunc_attr_ok:
+    or cl, ATTR_ARCHIVE
+    mov [es:bx + 11], cl
+    push ax
+    push bx
+    mov eax, [cs:found_dir_lba]
+    mov bx, DBUF_DIR_OFF
+    call disk_write_sector
+    pop bx
+    pop ax
+    call fat_free_chain
+    jmp .bind_sft_to_entry
+.file_exists_5b:
+    mov ax, 0x0050              ; File exists
+    jmp .exit_err
+
+.create_new_ent:
+    cmp byte [ss:bp + FR_AX + 1], 0x6C
+    jne .do_alloc_ent
+    test byte [ss:bp + FR_DX], 0x10
+    jz near .file_nf                    ; 6Ch action 0x02 (replace existing only): fail if missing!
+.do_alloc_ent:
+    mov ax, di
+    call fat_alloc_dir_entry
+    jc .acc_denied
+    push si
+    push di
+    mov si, fat_name11
+    mov di, bx
+    mov cx, 11
+.cr_cp:
+    mov al, [cs:si]
+    mov [es:di], al
+    inc si
+    inc di
+    loop .cr_cp
+    pop di
+    pop si
+    mov cl, [ss:bp + FR_CX]
+    and cl, 0x27
+    or cl, ATTR_ARCHIVE
+    mov [es:bx + 11], cl
+    mov word [es:bx + 22], 0x32C0
+    mov word [es:bx + 24], 0x1CD6
+    mov word [es:bx + 26], 0
+    mov dword [es:bx + 28], 0
+    push bx
+    mov eax, [cs:found_dir_lba]
+    mov bx, DBUF_DIR_OFF
+    call disk_write_sector
+    pop bx
+    cmp byte [ss:bp + FR_AX + 1], 0x6C
+    jne .bind_sft_to_entry
+    mov word [ss:bp + FR_CX], 2         ; 6Ch action taken = 2 (created)
+    jmp .bind_sft_to_entry
+
+.fn_3d_open:
+    mov al, [ss:bp + FR_AX]
+.fn_3d_open_core:
+    mov [cs:tmp_open_mode], al
+    call check_char_device_open
+    jnc .char_dev_opened
+    mov word [cs:dir_start_idx], 0
+    mov byte [cs:dir_want_vol], 0
+    call fat_resolve_parent
+    jc near .exit_err
+    cmp byte [cs:path_is_root], 1
+    je .file_nf
+    cmp byte [cs:active_vol_idx], 3
+    je .open_iso_file
+    mov si, fat_name11
+    call fat_find_in_dir
+    jc .file_nf
+    test byte [es:bx + 11], (ATTR_DIRECTORY | ATTR_VOLUME_ID)
+    jnz .acc_denied
+    jmp .bind_sft_to_entry
+
+.open_iso_file:
+    test byte [cs:tmp_open_mode], 0x03  ; Reject Write-Only / Read-Write on CD-ROM
+    jnz near .acc_denied
+    mov dword [cs:iso_scan_off], 0
+    mov si, fat_name11
+    call iso_find_in_dir
+    jc near .file_nf
+    test byte [es:bx + 11], (ATTR_DIRECTORY | ATTR_VOLUME_ID)
+    jnz near .acc_denied
+    mov eax, [cs:iso_found_lba]
+    mov [cs:found_dir_lba], eax
+    mov word [cs:found_dir_off], 0
+
+.bind_sft_to_entry:
+    ; ES:BX points to 32-byte dir entry in [fat_buf_seg:DBUF_DIR_OFF + found_dir_off]
+    mov cx, [es:bx + 26]        ; Start cluster
+    mov edx, [es:bx + 28]       ; File size
+    mov al, [es:bx + 11]        ; Attr
+    mov [cs:tmp_open_attr], al
+    mov ax, [es:bx + 22]
+    mov [cs:tmp_open_time], ax
+    mov ax, [es:bx + 24]
+    mov [cs:tmp_open_date], ax
+
+    call jft_alloc_handle       ; Out: BX = user handle, SI = SFT offset
+    jc .too_many_files
+    mov es, [cs:sft_seg]
+    mov word [es:si + SFT_MODE], 0x0002
+    mov al, [cs:tmp_open_attr]
+    mov [es:si + SFT_ATTR], al
+    mov al, [cs:active_vol_idx]
+    or al, 0x80
+    mov [es:si + SFT_DEV_ID], al
+    mov [es:si + SFT_START_CLUSTER], cx
+    mov [es:si + SFT_CUR_CLUSTER], cx
+    mov word [es:si + SFT_CUR_CLUSTER_IDX], 0
+    mov [es:si + SFT_FILE_SIZE], edx
+    mov dword [es:si + SFT_FILE_POS], 0
+    mov eax, [cs:found_dir_lba]
+    mov [es:si + SFT_DIR_SECTOR], eax
+    mov ax, [cs:found_dir_off]
+    mov [es:si + SFT_DIR_OFFSET], ax
+    mov ax, [cs:tmp_open_time]
+    mov [es:si + SFT_TIME], ax
+    mov ax, [cs:tmp_open_date]
+    mov [es:si + SFT_DATE], ax
+    mov word [es:si + SFT_FLAGS], 0
+    mov [ss:bp + FR_AX], bx
+    jmp .exit_ok
+
+.char_dev_opened:
+    mov [ss:bp + FR_AX], bx
+    jmp .exit_ok
+
+.too_many_files:
+    mov ax, ERR_TOO_MANY_FILES
+    jmp .exit_err
+
+.fn_3e_close:
+    call sft_close_handle
+    jc .bad_hdl
+    jmp .exit_ok
+.bad_hdl:
+    mov ax, ERR_INVALID_HANDLE
+    jmp .exit_err
+
+.fn_68_commit:
+    call jft_get_sft_off
+    jc .bad_hdl
+    call fat_sft_commit_dir
+    jmp .exit_ok
+
+.fn_3f_read:
+    call jft_get_sft_off
+    jc .bad_hdl
+    mov es, [cs:sft_seg]
+    test word [es:si + SFT_MODE], 0x8000
+    jnz .read_char_dev
+    call fat_sft_read
+    mov [ss:bp + FR_AX], ax
+    jmp .exit_ok
+.read_char_dev:
+    cmp byte [es:si + SFT_DEV_ID], 3    ; NUL or EMMXXXX0 -> EOF (0 bytes)
+    jae .read_nul
+    jcxz .read_nul
+    ; Read from CON until CR or CX bytes
+    mov di, dx
+    xor bx, bx
+.rc_lp:
+    cmp bx, cx
+    jae .rc_done
+    call con_getc
+    cmp al, 0x0D
+    je .rc_cr
+    mov [ds:di], al
+    inc di
+    inc bx
+    call con_putc
+    jmp .rc_lp
+.rc_cr:
+    mov byte [ds:di], 0x0D
+    inc di
+    inc bx
+    mov al, 0x0D
+    call con_putc
+    cmp bx, cx
+    jae .rc_done
+    mov byte [ds:di], 0x0A
+    inc bx
+    mov al, 0x0A
+    call con_putc
+.rc_done:
+    mov [ss:bp + FR_AX], bx
+    jmp .exit_ok
+.read_nul:
+    mov word [ss:bp + FR_AX], 0
+    jmp .exit_ok
+
+.fn_40_write:
+    call jft_get_sft_off
+    jc .bad_hdl
+    mov es, [cs:sft_seg]
+    test word [es:si + SFT_MODE], 0x8000
+    jnz .write_char_dev
+    cmp byte [es:si + SFT_DEV_ID], 0x83
+    je near .acc_denied
+    call fat_sft_write
+    mov [ss:bp + FR_AX], ax
+    jmp .exit_ok
+.write_char_dev:
+    cmp byte [es:si + SFT_DEV_ID], 3    ; NUL -> discard all CX bytes!
+    jae .write_nul
+    mov si, dx
+    mov bx, cx
+    jcxz .write_nul
+.wc_lp:
+    lodsb
+    call con_putc
+    loop .wc_lp
+    mov [ss:bp + FR_AX], bx
+    jmp .exit_ok
+.write_nul:
+    mov [ss:bp + FR_AX], cx
+    jmp .exit_ok
+
+.fn_41_unlink:
+    mov word [cs:dir_start_idx], 0
+    mov byte [cs:dir_want_vol], 0
+    call fat_resolve_parent
+    jc near .exit_err
+    cmp byte [cs:active_vol_idx], 3
+    je near .acc_denied
+    cmp byte [cs:path_is_root], 1
+    je .acc_denied
+    mov si, fat_name11
+    call fat_find_in_dir
+    jc .file_nf
+    test byte [es:bx + 11], (ATTR_DIRECTORY | ATTR_VOLUME_ID | ATTR_READONLY)
+    jnz .acc_denied
+    mov byte [es:bx], 0xE5
+    mov ax, [es:bx + 26]
+    push ax
+    mov eax, [cs:found_dir_lba]
+    mov bx, DBUF_DIR_OFF
+    call disk_write_sector
+    pop ax
+    call fat_free_chain
+    jmp .exit_ok
+
+.fn_42_lseek:
+    call jft_get_sft_off
+    jc .bad_hdl
+    mov es, [cs:sft_seg]
+    mov ax, cx
+    shl eax, 16
+    mov ax, dx                  ; EAX = signed 32-bit offset
+    mov cl, [ss:bp + FR_AX]     ; AL = origin (0, 1, 2)
+    cmp cl, 0
+    je .seek_set
+    cmp cl, 1
+    je .seek_cur
+    cmp cl, 2
+    je .seek_end
+    mov ax, ERR_INVALID_FUNC
+    jmp .exit_err
+.seek_cur:
+    add eax, [es:si + SFT_FILE_POS]
+    jmp .seek_set
+.seek_end:
+    add eax, [es:si + SFT_FILE_SIZE]
+.seek_set:
+    test eax, eax
+    jns .seek_store
+    xor eax, eax
+.seek_store:
+    mov [es:si + SFT_FILE_POS], eax
+    mov [ss:bp + FR_AX], ax
+    shr eax, 16
+    mov [ss:bp + FR_DX], ax
+    jmp .exit_ok
+
+.fn_43_chmod:
+    mov word [cs:dir_start_idx], 0
+    mov byte [cs:dir_want_vol], 0
+    call fat_resolve_parent
+    jc near .exit_err
+    cmp byte [cs:path_is_root], 1
+    jne .chm_lookup
+    mov word [ss:bp + FR_CX], ATTR_DIRECTORY
+    jmp .exit_ok
+.chm_lookup:
+    cmp byte [cs:active_vol_idx], 3
+    je .chm_iso
+    mov si, fat_name11
+    call fat_find_in_dir
+    jc .file_nf
+    cmp byte [ss:bp + FR_AX], 0
+    jne .chm_set
+    movzx cx, byte [es:bx + 11]
+    mov [ss:bp + FR_CX], cx
+    jmp .exit_ok
+.chm_iso:
+    cmp byte [ss:bp + FR_AX], 0
+    jne near .acc_denied
+    mov dword [cs:iso_scan_off], 0
+    mov si, fat_name11
+    call iso_find_in_dir
+    jc near .file_nf
+    movzx cx, byte [es:bx + 11]
+    mov [ss:bp + FR_CX], cx
+    jmp .exit_ok
+.chm_set:
+    mov al, [es:bx + 11]
+    and al, ATTR_DIRECTORY
+    mov cl, [ss:bp + FR_CX]
+    and cl, 0x27
+    or al, cl
+    mov [es:bx + 11], al
+    mov eax, [cs:found_dir_lba]
+    mov bx, DBUF_DIR_OFF
+    call disk_write_sector
+    jmp .exit_ok
+
+.fn_44_ioctl:
+    mov al, [ss:bp + FR_AX]
+    cmp al, 0x00
+    je .ioctl_get_info
+    cmp al, 0x06
+    je .ioctl_ready
+    cmp al, 0x07
+    je .ioctl_ready
+    cmp al, 0x08
+    je .ioctl_fixed
+    cmp al, 0x09
+    je .ioctl_local
+    mov word [ss:bp + FR_AX], 0
+    jmp .exit_ok
+.ioctl_get_info:
+    call jft_get_sft_off
+    jc .bad_hdl
+    mov es, [cs:sft_seg]
+    test word [es:si + SFT_MODE], 0x8000
+    jz .ioctl_disk
+    mov word [ss:bp + FR_DX], 0x80D3    ; Character device, ready!
+    jmp .exit_ok
+.ioctl_disk:
+    movzx dx, byte [es:si + SFT_DEV_ID]
+    and dx, 0x001F
+    mov [ss:bp + FR_DX], dx
+    jmp .exit_ok
+.ioctl_ready:
+    mov byte [ss:bp + FR_AX], 0xFF      ; Ready (crucial for EMMXXXX0 check!)
+    jmp .exit_ok
+.ioctl_fixed:
+    ; BL = drive (0=default, 1=A:, 3=C:, 4=D:) -> 0=removable, 1=fixed
+    mov al, [ss:bp + FR_BX]
+    test al, al
+    jnz .ic_f_exp
+    push ds
+    mov bx, LOW_STUB_SEG
+    mov ds, bx
+    mov al, [ds:LS_CUR_DRIVE]
+    inc al
+    pop ds
+.ic_f_exp:
+    mov word [ss:bp + FR_AX], 0x0001    ; Fixed disk (C:)
+    cmp al, 3
+    je .exit_ok
+    mov word [ss:bp + FR_AX], 0x0000    ; Removable (A: or D: CD-ROM!)
+    jmp .exit_ok
+.ioctl_local:
+    ; BL = drive (0=default, 1=A:, 3=C:, 4=D: CD-ROM) -> DX bit 12 = Remote/Redirector
+    mov al, [ss:bp + FR_BX]
+    test al, al
+    jnz .ic_l_exp
+    push ds
+    mov bx, LOW_STUB_SEG
+    mov ds, bx
+    mov al, [ds:LS_CUR_DRIVE]
+    inc al
+    pop ds
+.ic_l_exp:
+    cmp al, 4
+    jne .ic_l_not_cd
+    push ds
+    mov bx, LOW_STUB_SEG
+    mov ds, bx
+    cmp byte [ds:LS_CD_LOADED], 1
+    pop ds
+    jne .ic_l_bad_drv
+    mov word [ss:bp + FR_DX], 0x1000    ; Bit 12 = Remote / MSCDEX Redirector drive!
+    jmp .exit_ok
+.ic_l_not_cd:
+    cmp al, 1
+    je .ic_l_ok
+    cmp al, 3
+    je .ic_l_ok
+.ic_l_bad_drv:
+    mov ax, ERR_INVALID_DRIVE
+    jmp .exit_err
+.ic_l_ok:
+    mov word [ss:bp + FR_DX], 0x0000
+    jmp .exit_ok
+
+.fn_45_dup:
+    call jft_get_sft_off
+    jc .bad_hdl
+    mov cl, al                  ; Wait: read SFT index directly from JFT!
+    push ds
+    mov ax, LOW_STUB_SEG
+    mov ds, ax
+    mov ds, [ds:LS_CUR_PSP]
+    mov cl, [ds:0x0018 + bx]
+    xor di, di
+.dup_f:
+    cmp di, 20
+    jae .dup_full
+    cmp byte [ds:0x0018 + di], 0xFF
+    je .dup_ok
+    inc di
+    jmp .dup_f
+.dup_ok:
+    mov [ds:0x0018 + di], cl
+    pop ds
+    mov es, [cs:sft_seg]
+    inc word [es:si + SFT_REF_COUNT]
+    mov [ss:bp + FR_AX], di
+    jmp .exit_ok
+.dup_full:
+    pop ds
+    jmp .too_many_files
+
+.fn_46_dup2:
+    call jft_get_sft_off        ; Verify BX valid
+    jc .bad_hdl
+    cmp cx, 20
+    jae .bad_hdl
+    push bx
+    mov bx, cx
+    call sft_close_handle       ; Close target CX if open
+    pop bx
+    push ds
+    mov ax, LOW_STUB_SEG
+    mov ds, ax
+    mov ds, [ds:LS_CUR_PSP]
+    mov al, [ds:0x0018 + bx]
+    mov di, cx
+    mov [ds:0x0018 + di], al
+    movzx si, al
+    shl si, 5
+    pop ds
+    mov es, [cs:sft_seg]
+    inc word [es:si + SFT_REF_COUNT]
+    jmp .exit_ok
+
+.fn_56_rename:
+    ; DS:DX = old path, ES:DI = new path (within same directory or target dir)
+    mov word [cs:dir_start_idx], 0
+    mov byte [cs:dir_want_vol], 0
+    call fat_resolve_parent
+    jc near .exit_err
+    cmp byte [cs:active_vol_idx], 3
+    je near .acc_denied
+    mov si, fat_name11
+    call fat_find_in_dir
+    jc .file_nf
+    ; Save old entry LBA, offset & volume
+    mov eax, [cs:found_dir_lba]
+    mov [cs:ren_old_lba], eax
+    mov ax, [cs:found_dir_off]
+    mov [cs:ren_old_off], ax
+    mov al, [cs:active_vol_idx]
+    mov [cs:ren_old_vol], al
+
+    ; Parse new name from ES:DI
+    push ds
+    mov ds, [ss:bp + FR_ES]
+    mov dx, [ss:bp + FR_DI]
+    call fat_resolve_parent
+    pop ds
+    jc near .exit_err
+    mov al, [cs:active_vol_idx]
+    cmp al, [cs:ren_old_vol]
+    je .ren_same_vol
+    mov ax, ERR_NOT_SAME_DEV
+    jmp .exit_err
+.ren_same_vol:
+    ; Copy fat_name11 into old entry
+    mov es, [cs:fat_buf_seg]
+    mov eax, [cs:ren_old_lba]
+    mov bx, DBUF_DIR_OFF
+    call disk_read_sector
+    mov di, DBUF_DIR_OFF
+    add di, [cs:ren_old_off]
+    mov si, fat_name11
+    mov cx, 11
+.ren_cp:
+    mov al, [cs:si]
+    mov [es:di], al
+    inc si
+    inc di
+    loop .ren_cp
+    mov bx, DBUF_DIR_OFF
+    call disk_write_sector
+    jmp .exit_ok
+
+.fn_57_ftime:
+    call jft_get_sft_off
+    jc .bad_hdl
+    mov es, [cs:sft_seg]
+    cmp byte [ss:bp + FR_AX], 0
+    jne .ft_set
+    mov cx, [es:si + SFT_TIME]
+    mov dx, [es:si + SFT_DATE]
+    mov [ss:bp + FR_CX], cx
+    mov [ss:bp + FR_DX], dx
+    jmp .exit_ok
+.ft_set:
+    mov [es:si + SFT_TIME], cx
+    mov [es:si + SFT_DATE], dx
+    jmp .exit_ok
+
+; --- FINDFIRST (4Eh) / FINDNEXT (4Fh) ---
+.fn_4e_findfirst:
+    ; DS:DX = wildcard filespec, CX = search attribute mask
+    mov word [cs:dir_start_idx], 0
+    mov [cs:dir_want_vol], cl
+    call fat_resolve_parent
+    jc near .exit_err
+    cmp byte [cs:path_is_root], 1
+    je .no_more_files
+
+    ; Populate DTA search state at [LS_CUR_DTA_SEG:LS_CUR_DTA_OFF]:
+    ;   +00: word dir_cluster
+    ;   +02: word next_entry_idx
+    ;   +04: byte search_attr
+    ;   +05: 11-byte wildcard pattern
+    push ds
+    mov bx, LOW_STUB_SEG
+    mov ds, bx
+    mov es, [ds:LS_CUR_DTA_SEG]
+    mov di, [ds:LS_CUR_DTA_OFF]
+    pop ds
+    mov [es:di + 0], ax
+    mov word [es:di + 2], 0
+    mov cl, [ss:bp + FR_CX]
+    mov [es:di + 4], cl
+    mov al, [cs:active_vol_idx]
+    mov [es:di + 0x10], al
+    cmp al, 3
+    jne .ff_copy_pat
+    ; For ISO-9660 (Drive D:), pack 24-bit dir LBA in DTA[0..2], dir sector count in DTA[3],
+    ; and 32-bit byte scan offset in DTA[0x11..0x14]!
+    mov eax, [cs:iso_cur_dir_lba]
+    mov [es:di + 0], eax
+    mov eax, [cs:iso_cur_dir_len]
+    add eax, 2047
+    shr eax, 11
+    test eax, eax
+    jnz .ff_iso_sc_nz
+    mov al, 1
+.ff_iso_sc_nz:
+    cmp eax, 255
+    jbe .ff_iso_sc_ok
+    mov al, 255
+.ff_iso_sc_ok:
+    mov [es:di + 3], al
+    mov dword [es:di + 0x11], 0
+.ff_copy_pat:
+    push di
+    add di, 5
+    mov si, fat_name11
+    mov cx, 11
+.ff_pat:
+    mov al, [cs:si]
+    mov [es:di], al
+    inc si
+    inc di
+    loop .ff_pat
+    pop di
+
+.fn_4f_findnext:
+    mov ax, LOW_STUB_SEG
+    mov ds, ax
+    mov ds, [ds:LS_CUR_DTA_SEG]
+    mov di, [ss:bp + FR_DI]     ; keep safe, load DTA offset into SI_DTA
+    push ax
+    mov es, ax
+    mov si, [es:LS_CUR_DTA_OFF] ; DS:SI -> DTA!
+    pop ax
+
+    mov al, [ds:si + 0x10]
+    call fat_select_volume
+    jc near .no_more_files
+
+    ; Copy 11-byte pattern from DTA+5 to CS:fat_name11
+    push di
+    mov cx, 11
+    mov di, fat_name11
+.fn_cp_p:
+    mov al, [ds:si + 5]
+    mov [cs:di], al
+    inc si
+    inc di
+    loop .fn_cp_p
+    sub si, 11
+    pop di
+
+.fn_retry:
+    cmp byte [ds:si + 0x10], 3
+    je .fn_retry_iso
+
+    mov ax, [ds:si + 0]         ; dir_cluster
+    mov cx, [ds:si + 2]         ; next_entry_idx
+    mov [cs:dir_start_idx], cx
+    mov cl, [ds:si + 4]         ; search_attr
+    mov [cs:dir_want_vol], cl
+
+    push ds
+    push si
+    mov si, fat_name11
+    call fat_find_in_dir        ; Out: ES:BX = matched 32-byte dir entry
+    pop si
+    pop ds
+    jc near .no_more_files
+
+    ; Advance next_entry_idx in DTA to found_entry_idx + 1
+    mov ax, [cs:found_entry_idx]
+    inc ax
+    mov [ds:si + 2], ax
+    jmp .fn_attr_filter
+
+.fn_retry_iso:
+    mov eax, [ds:si + 0]
+    and eax, 0x00FFFFFF
+    mov [cs:iso_cur_dir_lba], eax
+    movzx eax, byte [ds:si + 3]
+    shl eax, 11
+    mov [cs:iso_cur_dir_len], eax
+    mov eax, [ds:si + 0x11]
+    mov [cs:iso_scan_off], eax
+    mov cl, [ds:si + 4]
+    mov [cs:dir_want_vol], cl
+
+    push ds
+    push si
+    mov si, fat_name11
+    call iso_find_in_dir
+    pop si
+    pop ds
+    jc .no_more_files
+
+    mov eax, [cs:iso_next_off]
+    mov [ds:si + 0x11], eax
+
+.fn_attr_filter:
+    ; Filter by DOS search attribute rules:
+    ; Normal search (attr=0) matches normal/RO/archive; Directory/Hidden/System/Vol require mask bit!
+    mov al, [es:bx + 11]
+    mov cl, [ds:si + 4]
+    cmp cl, ATTR_VOLUME_ID
+    jne .fn_chk_attr
+    test al, ATTR_VOLUME_ID
+    jz .fn_retry
+    jmp .fn_fill_dta
+.fn_chk_attr:
+    mov ah, al
+    and ah, (ATTR_HIDDEN | ATTR_SYSTEM | ATTR_DIRECTORY | ATTR_VOLUME_ID)
+    jz .fn_fill_dta
+    not cl
+    test ah, cl
+    jnz .fn_retry
+
+.fn_fill_dta:
+    mov [ds:si + 0x15], al
+    mov ax, [es:bx + 22]
+    mov [ds:si + 0x16], ax
+    mov ax, [es:bx + 24]
+    mov [ds:si + 0x18], ax
+    mov eax, [es:bx + 28]
+    mov [ds:si + 0x1A], eax
+
+    ; Format 8.3 ASCIIZ filename into DTA + 0x1E
+    lea di, [si + 0x1E]
+    ; Check "." or ".."
+    cmp byte [es:bx], '.'
+    jne .fn_fmt_std
+    mov byte [ds:di], '.'
+    inc di
+    cmp byte [es:bx + 1], '.'
+    jne .fn_nul_term
+    mov byte [ds:di], '.'
+    inc di
+    jmp .fn_nul_term
+
+.fn_fmt_std:
+    test byte [es:bx + 11], ATTR_VOLUME_ID
+    jz .fn_fmt_83
+    ; Volume ID: copy up to 11 chars without inserting '.' and trim trailing spaces!
+    mov cx, 11
+    mov dx, di
+.fn_vol_cp:
+    mov al, [es:bx]
+    mov [ds:di], al
+    inc bx
+    inc di
+    loop .fn_vol_cp
+.fn_vol_trim:
+    cmp di, dx
+    jbe .fn_nul_term
+    cmp byte [ds:di - 1], ' '
+    jne .fn_nul_term
+    dec di
+    jmp .fn_vol_trim
+
+.fn_fmt_83:
+    mov cx, 8
+    mov dx, bx
+.fn_stem:
+    mov al, [es:bx]
+    cmp al, ' '
+    je .fn_stem_end
+    mov [ds:di], al
+    inc di
+    inc bx
+    loop .fn_stem
+.fn_stem_end:
+    mov bx, dx
+    cmp byte [es:bx + 8], ' '
+    je .fn_nul_term
+    mov byte [ds:di], '.'
+    inc di
+    add bx, 8
+    mov cx, 3
+.fn_ext:
+    mov al, [es:bx]
+    cmp al, ' '
+    je .fn_nul_term
+    mov [ds:di], al
+    inc di
+    inc bx
+    loop .fn_ext
+.fn_nul_term:
+    mov byte [ds:di], 0
+    jmp .exit_ok
+
+.no_more_files:
+    mov ax, ERR_NO_MORE_FILES
+    jmp .exit_err
+
+; =============================================================================
+; Program Execution (AX=4B00h Load & Execute: .COM and MZ .EXE!) & Termination
+; =============================================================================
+.fn_4b_exec:
+    mov al, [ss:bp + FR_AX]
+    mov [cs:exec_subfn], al
+    cmp al, 0x00
+    je .exec_load_go
+    cmp al, 0x03
+    je .exec_load_go
+    mov ax, ERR_INVALID_FUNC
+    jmp .exit_err
+
+.exec_load_go:
+    ; DS:DX = program/overlay path, ES:BX = parameter block:
+    ;   AL=00h: +00 word env_seg, +02 far ptr cmd_tail, +06 fcb1, +0A fcb2
+    ;   AL=03h: +00 word load_seg, +02 word reloc_factor (Load Overlay!)
+    mov es, [ss:bp + FR_ES]
+    cmp byte [cs:exec_subfn], 0x03
+    je .save_ovl_pb
+    mov ax, [es:bx + 0x00]
+    mov [cs:exec_req_env], ax
+    mov ax, [es:bx + 0x02]
+    mov [cs:exec_tail_off], ax
+    mov ax, [es:bx + 0x04]
+    mov [cs:exec_tail_seg], ax
+    jmp .cp_exec_path
+.save_ovl_pb:
+    mov ax, [es:bx + 0x00]
+    mov [cs:mz_load_seg], ax
+    mov ax, [es:bx + 0x02]
+    mov [cs:mz_reloc_fac], ax
+.cp_exec_path:
+
+    ; Copy caller's program path string into CS:exec_path_buf
+    push si
+    push di
+    mov si, dx
+    mov di, exec_path_buf
+    mov cx, 63
+.ep_cp:
+    lodsb
+    call to_upper_al
+    mov [cs:di], al
+    inc di
+    test al, al
+    jz .ep_done
+    loop .ep_cp
+    mov byte [cs:di], 0
+.ep_done:
+    pop di
+    pop si
+
+    ; Extract 8-char program stem for MCB_NAME (so MEM /C shows exact names!)
+    call extract_exec_mcb_name
+    mov byte [cs:exec_child_ext], 0
+
+    ; Open target executable via internal file lookup
+    mov word [cs:dir_start_idx], 0
+    mov byte [cs:dir_want_vol], 0
+    call fat_resolve_parent
+    jc near .exit_err
+    cmp byte [cs:path_is_root], 1
+    je near .file_nf
+    mov si, fat_name11
+    cmp byte [cs:active_vol_idx], 3
+    je .exec_find_iso
+    call fat_find_in_dir
+    jc near .file_nf
+    jmp .exec_found_ok
+.exec_find_iso:
+    mov dword [cs:iso_scan_off], 0
+    call iso_find_in_dir
+    jc near .file_nf
+    mov eax, [cs:iso_found_lba]
+    mov [cs:found_dir_lba], eax
+.exec_found_ok:
+    test byte [es:bx + 11], (ATTR_DIRECTORY | ATTR_VOLUME_ID)
+    jnz near .acc_denied
+
+    ; Bind temporary kernel SFT slot (MAX_SFT_ENTRIES - 1) to read executable
+    mov cx, [es:bx + 26]
+    mov edx, [es:bx + 28]
+    mov [cs:exec_file_size], edx
+    mov si, (MAX_SFT_ENTRIES - 1) * SFT_ENTRY_SIZE
+    mov es, [cs:sft_seg]
+    mov word [es:si + SFT_REF_COUNT], 1
+    mov word [es:si + SFT_MODE], 0
+    mov al, [cs:active_vol_idx]
+    or al, 0x80
+    mov [es:si + SFT_DEV_ID], al
+    mov [es:si + SFT_START_CLUSTER], cx
+    mov [es:si + SFT_CUR_CLUSTER], cx
+    mov word [es:si + SFT_CUR_CLUSTER_IDX], 0
+    mov [es:si + SFT_FILE_SIZE], edx
+    mov dword [es:si + SFT_FILE_POS], 0
+    mov eax, [cs:found_dir_lba]
+    mov [es:si + SFT_DIR_SECTOR], eax
+
+    ; Read first 32 bytes into CS:exec_mz_hdr to check for 'MZ' / 'ZM' signature!
+    push ds
+    push cs
+    pop ds
+    mov dx, exec_mz_hdr
+    mov cx, 32
+    call fat_sft_read
+    pop ds
+
+    ; AL=03h (Load Overlay): skip environment & PSP allocation, load directly into mz_load_seg!
+    cmp byte [cs:exec_subfn], 0x03
+    je .load_overlay_4b03
+
+    ; Build child Environment Block (allocated in UMB first so it takes 0 B low RAM!)
+    call exec_build_child_env   ; Out: [cs:exec_env_seg]
+
+    ; Check MZ header
+    mov ax, [cs:exec_mz_hdr + 0]
+    cmp ax, 0x5A4D              ; 'MZ'
+    je .load_mz_exe
+    cmp ax, 0x4D5A              ; 'ZM'
+    je .load_mz_exe
+
+    ; --- .COM Binary Loader ---
+    ; Request largest available block (or exact size if High-First/UMB!)
+    mov ax, LOW_STUB_SEG
+    mov ds, ax
+    mov dx, MCB_OWNER_DOS       ; Temporary owner until PSP segment known
+    mov bl, [ds:LS_ALLOC_STRAT]
+    test bl, (ALLOC_HIGH_ONLY | ALLOC_HIGH_FIRST)
+    jz .com_low_max
+    ; When LOADHIGH is active: try allocating file_size + 256B PSP + 2KB stack in UMB first!
+    mov eax, [cs:exec_file_size]
+    add eax, 0x090F             ; +256B PSP + 2KB stack/BSS headroom
+    shr eax, 4
+    cmp eax, 0x1000
+    jbe .com_try_umb
+    mov eax, 0x1000
+.com_try_umb:
+    mov cx, ax
+    call dos_alloc_mem
+    jnc .com_got_blk
+.com_low_max:
+    ; Query max free paragraphs & allocate all of it (standard DOS .COM behavior!)
+    mov cx, 0xFFFF
+    call dos_alloc_mem
+    cmp bx, 0x0040              ; At least 1 KB
+    jb .exec_oom
+    mov cx, bx
+    call dos_alloc_mem
+    jc .exec_oom
+
+.com_got_blk:
+    mov [cs:exec_psp_seg], ax
+    ; Stamp owner = PSP segment & 8-char name on MCB and env MCB!
+    call exec_stamp_mcb_owners
+    call exec_init_child_psp
+
+    ; Rewind file to 0 and read entire .COM image into [exec_psp_seg : 0x0100]
+    mov es, [cs:sft_seg]
+    mov si, (MAX_SFT_ENTRIES - 1) * SFT_ENTRY_SIZE
+    mov dword [es:si + SFT_FILE_POS], 0
+    push ds
+    mov ds, [cs:exec_psp_seg]
+    mov dx, 0x0100
+    mov ecx, [cs:exec_file_size]
+    cmp ecx, 0xFE00
+    jbe .com_rd_ok
+    mov ecx, 0xFE00
+.com_rd_ok:
+    call fat_sft_read
+    pop ds
+    mov es, [cs:sft_seg]
+    mov word [es:si + SFT_REF_COUNT], 0
+
+    ; Compute initial SP for .COM (min(block_paras * 16, 0xFFFE) & ~1, push 0x0000!)
+    mov ax, [cs:exec_psp_seg]
+    dec ax
+    mov es, ax
+    mov bx, [es:MCB_SIZE]
+    cmp bx, 0x1000
+    jb .com_small_sp
+    mov bx, 0xFFFE
+    jmp .com_set_entry
+.com_small_sp:
+    shl bx, 4
+    sub bx, 2
+    and bx, 0xFFFE
+.com_set_entry:
+    mov es, [cs:exec_psp_seg]
+    mov word [es:bx], 0x0000    ; Near RET -> PSP:0000 (INT 20h)!
+    mov [cs:exec_init_ss], es
+    mov [cs:exec_init_sp], bx
+    mov [cs:exec_init_cs], es
+    mov word [cs:exec_init_ip], 0x0100
+    jmp .launch_child_process
+
+.load_overlay_4b03:
+    mov ax, [cs:exec_mz_hdr + 0]
+    cmp ax, 0x5A4D              ; 'MZ'
+    je .ovl_mz
+    cmp ax, 0x4D5A              ; 'ZM'
+    je .ovl_mz
+    ; Raw binary overlay: load entire file at mz_load_seg:0000 with 0 relocations
+    mov dword [cs:mz_hdr_bytes], 0
+    mov eax, [cs:exec_file_size]
+    mov [cs:mz_img_bytes], eax
+    mov word [cs:exec_mz_hdr + 0x06], 0
+    jmp .mz_read_image
+.ovl_mz:
+    movzx eax, word [cs:exec_mz_hdr + 0x04]
+    shl eax, 9
+    movzx ebx, word [cs:exec_mz_hdr + 0x02]
+    test bx, bx
+    jz .ovl_exact
+    sub eax, 512
+    add eax, ebx
+.ovl_exact:
+    movzx ebx, word [cs:exec_mz_hdr + 0x08]
+    shl ebx, 4
+    mov [cs:mz_hdr_bytes], ebx
+    sub eax, ebx
+    mov [cs:mz_img_bytes], eax
+    jmp .mz_read_image
+
+    ; --- MZ .EXE Binary Loader (with Full Relocation Fixups!) ---
+.load_mz_exe:
+    ; MZ Header fields:
+    ; +02: last_page_bytes, +04: total_512_pages, +06: reloc_count, +08: hdr_paras
+    ; +0A: min_extra_paras, +0C: max_extra_paras, +0E: init_ss, +10: init_sp
+    ; +14: init_ip, +16: init_cs, +18: reloc_table_off
+    movzx eax, word [cs:exec_mz_hdr + 0x04]
+    shl eax, 9                  ; pages * 512
+    movzx ebx, word [cs:exec_mz_hdr + 0x02]
+    test bx, bx
+    jz .mz_pages_exact
+    sub eax, 512
+    add eax, ebx
+.mz_pages_exact:
+    ; Detect appended 32-bit DOS extender payload (LE/LX/W4/3P/COFF: DOS/4GW,
+    ; DJGPP/CWSDPMI, PMODE/W, CauseWay, Phar Lap) when file extends >512B past MZ image.
+    mov edx, eax
+    add edx, 512
+    cmp [cs:exec_file_size], edx
+    jbe .mz_no_ext
+    mov byte [cs:exec_child_ext], 1
+.mz_no_ext:
+    movzx ebx, word [cs:exec_mz_hdr + 0x08]
+    shl ebx, 4                  ; header bytes
+    mov [cs:mz_hdr_bytes], ebx
+    sub eax, ebx                ; EAX = load module image bytes
+    mov [cs:mz_img_bytes], eax
+
+    add eax, 15
+    shr eax, 4                  ; Image paragraphs
+    add eax, 0x10               ; +16 paragraphs for 256-byte PSP!
+    mov [cs:mz_base_paras], ax
+
+    mov bx, ax
+    add bx, [cs:exec_mz_hdr + 0x0A]     ; + minalloc
+    mov [cs:mz_min_paras], bx
+
+    ; Compute desired paragraphs = base + maxalloc (clamped to 0xFFFF)
+    movzx ecx, word [cs:mz_base_paras]
+    movzx edx, word [cs:exec_mz_hdr + 0x0C]
+    test dx, dx
+    jnz .mz_calc_des
+    mov edx, [cs: mz_min_paras] ; If maxalloc==0, allocate min_paras
+    mov ecx, edx
+    jmp .mz_do_alloc
+.mz_calc_des:
+    add ecx, edx
+    cmp ecx, 0xFFFF
+    jbe .mz_do_alloc
+    mov ecx, 0xFFFF
+
+.mz_do_alloc:
+    mov dx, MCB_OWNER_DOS
+    call dos_alloc_mem
+    jnc .mz_got_blk
+    ; BX = largest free block; check if BX >= mz_min_paras!
+    cmp bx, [cs:mz_min_paras]
+    jb .exec_oom
+    mov cx, bx
+    mov dx, MCB_OWNER_DOS
+    call dos_alloc_mem
+    jc .exec_oom
+
+.mz_got_blk:
+    mov [cs:exec_psp_seg], ax
+    add ax, 0x0010              ; Load segment right after 256-byte PSP!
+    mov [cs:mz_load_seg], ax
+    mov [cs:mz_reloc_fac], ax
+    call exec_stamp_mcb_owners
+    call exec_init_child_psp
+
+.mz_read_image:
+    ; Seek to mz_hdr_bytes and read mz_img_bytes in 32 KB chunks into mz_load_seg:0000!
+    mov es, [cs:sft_seg]
+    mov si, (MAX_SFT_ENTRIES - 1) * SFT_ENTRY_SIZE
+    mov eax, [cs:mz_hdr_bytes]
+    mov [es:si + SFT_FILE_POS], eax
+
+    mov edi, [cs:mz_img_bytes]
+    mov bx, [cs:mz_load_seg]
+.mz_rd_lp:
+    test edi, edi
+    jz .mz_apply_relocs
+    mov ecx, 0x8000             ; Read 32 KB per chunk
+    cmp edi, ecx
+    jae .mz_chunk_ok
+    mov ecx, edi
+.mz_chunk_ok:
+    push ds
+    push bx
+    push edi
+    mov ds, bx
+    xor dx, dx
+    call fat_sft_read
+    pop edi
+    pop bx
+    pop ds
+    movzx eax, ax
+    test eax, eax
+    jz .mz_apply_relocs
+    sub edi, eax
+    add bx, 0x0800              ; Advance destination segment by 32 KB (0x800 paras)
+    jmp .mz_rd_lp
+
+.mz_apply_relocs:
+    mov cx, [cs:exec_mz_hdr + 0x06]     ; Relocation count
+    jcxz .mz_relocs_done
+    movzx eax, word [cs:exec_mz_hdr + 0x18]
+    mov es, [cs:sft_seg]
+    mov si, (MAX_SFT_ENTRIES - 1) * SFT_ENTRY_SIZE
+    mov [es:si + SFT_FILE_POS], eax
+
+    mov di, cx                  ; Remaining relocations
+.mz_rel_lp:
+    test di, di
+    jz .mz_relocs_done
+    ; Read 1 relocation entry (4 bytes: word offset, word rel_seg)
+    push ds
+    push di
+    push cs
+    pop ds
+    mov dx, mz_reloc_pair
+    mov cx, 4
+    call fat_sft_read
+    pop di
+    pop ds
+    mov bx, [cs:mz_reloc_pair + 0]      ; Offset
+    mov ax, [cs:mz_reloc_pair + 2]      ; Relative segment
+    add ax, [cs:mz_load_seg]
+    mov es, ax
+    mov dx, [cs:mz_reloc_fac]
+    add [es:bx], dx                     ; Apply segment relocation!
+    dec di
+    jmp .mz_rel_lp
+
+.mz_relocs_done:
+    mov es, [cs:sft_seg]
+    mov si, (MAX_SFT_ENTRIES - 1) * SFT_ENTRY_SIZE
+    mov word [es:si + SFT_REF_COUNT], 0
+    cmp byte [cs:exec_subfn], 0x03
+    je near .exit_ok
+
+    mov ax, [cs:mz_load_seg]
+    add ax, [cs:exec_mz_hdr + 0x0E]
+    mov [cs:exec_init_ss], ax
+    mov ax, [cs:exec_mz_hdr + 0x10]
+    mov [cs:exec_init_sp], ax
+    mov ax, [cs:mz_load_seg]
+    add ax, [cs:exec_mz_hdr + 0x16]
+    mov [cs:exec_init_cs], ax
+    mov ax, [cs:exec_mz_hdr + 0x14]
+    mov [cs:exec_init_ip], ax
+
+.launch_child_process:
+    ; Save Parent's SS:SP & Current DTA inside Parent's PSP!
+    mov ax, LOW_STUB_SEG
+    mov ds, ax
+    dec byte [ds:LS_INDOS_FLAG]         ; Child starts with InDOS == 0!
+
+    mov es, [ds:LS_CUR_PSP]             ; Parent PSP
+    mov [es:0x002E], sp
+    mov [es:0x0030], ss
+    mov ax, [ds:LS_CUR_DTA_OFF]
+    mov [es:0x0038], ax
+    mov ax, [ds:LS_CUR_DTA_SEG]
+    mov [es:0x003A], ax
+    mov al, [cs:dpmi_auto_suppress]
+    mov [es:0x003C], al                 ; Save parent's DPMI-auto-suppress state
+    mov al, [cs:exec_child_ext]
+    or  [cs:dpmi_auto_suppress], al     ; Suppress built-in DPMI for self-extending child & its spawns
+
+    ; Activate Child PSP & default DTA = child_psp:0080
+    mov ax, [cs:exec_psp_seg]
+    mov [ds:LS_CUR_PSP], ax
+    mov word [ds:LS_CUR_DTA_OFF], 0x0080
+    mov [ds:LS_CUR_DTA_SEG], ax
+
+    ; Switch to Child SS:SP, DS=ES=child_psp, and jump to Child CS:IP!
+    cli
+    mov ss, [cs:exec_init_ss]
+    mov sp, [cs:exec_init_sp]
+    mov ds, ax
+    mov es, ax
+    push word 0x0202                    ; IF = 1
+    push word [cs:exec_init_cs]
+    push word [cs:exec_init_ip]
+    xor ax, ax
+    xor bx, bx
+    xor cx, cx
+    xor dx, dx
+    xor si, si
+    xor di, di
+    xor bp, bp
+    iret
+
+.exec_oom:
+    mov es, [cs:sft_seg]
+    mov si, (MAX_SFT_ENTRIES - 1) * SFT_ENTRY_SIZE
+    mov word [es:si + SFT_REF_COUNT], 0
+    mov ax, [cs:exec_env_seg]
+    test ax, ax
+    jz .exec_oom_ret
+    dec ax
+    mov es, ax
+    mov word [es:MCB_OWNER], MCB_OWNER_FREE
+    call mcb_coalesce_all
+.exec_oom_ret:
+    mov ax, ERR_INSUFFICIENT_MEM
+    jmp .exit_err
+
+; --- Termination: AH=00h, AH=4Ch, and TSR AH=31h ---
+.fn_00_term:
+    mov byte [ss:bp + FR_AX], 0
+.fn_4c_exit:
+    movzx ax, byte [ss:bp + FR_AX]      ; AL = exit code, AH = 0 (normal exit)
+    mov byte [cs:term_is_tsr], 0
+    jmp .terminate_common
+
+.fn_31_tsr:
+    movzx ax, byte [ss:bp + FR_AX]
+    mov ah, 0x03                        ; AH = 3 (TSR termination type)
+    mov byte [cs:term_is_tsr], 1
+    mov dx, [ss:bp + FR_DX]             ; Paragraphs to keep resident
+    mov [cs:term_tsr_paras], dx
+
+.terminate_common:
+    mov bx, LOW_STUB_SEG
+    mov ds, bx
+    mov [ds:LS_LAST_RC], ax
+    mov byte [ds:LS_INDOS_FLAG], 0
+
+    mov cx, [ds:LS_CUR_PSP]
+    cmp cx, [ds:LS_SHELL_PSP]
+    je .ignore_shell_exit               ; Root COMMAND.COM never terminates!
+
+    mov es, cx
+    mov di, [es:0x0016]                 ; Parent PSP segment!
+    ; Restore saved INT 22h, 23h, 24h from terminating PSP
+    push ds
+    xor bx, bx
+    mov ds, bx
+    mov ax, [es:0x000A]
+    mov [ds:0x22*4 + 0], ax
+    mov ax, [es:0x000C]
+    mov [ds:0x22*4 + 2], ax
+    mov ax, [es:0x000E]
+    mov [ds:0x23*4 + 0], ax
+    mov ax, [es:0x0010]
+    mov [ds:0x23*4 + 2], ax
+    mov ax, [es:0x0012]
+    mov [ds:0x24*4 + 0], ax
+    mov ax, [es:0x0014]
+    mov [ds:0x24*4 + 2], ax
+    pop ds
+
+    cmp byte [cs:term_is_tsr], 1
+    je .do_tsr_shrink
+
+    ; Normal exit: close handles and free ALL MCBs owned by child PSP CX!
+    call psp_close_all_handles
+    mov dx, cx
+    call mcb_free_by_owner
+    jmp .restore_parent
+
+.do_tsr_shrink:
+    ; Free child's environment block if still owned, and shrink PSP MCB to term_tsr_paras
+    mov ax, [es:0x002C]
+    test ax, ax
+    jz .tsr_resize_blk
+    dec ax
+    push es
+    mov es, ax
+    cmp [es:MCB_OWNER], cx
+    jne .tsr_skip_env
+    mov word [es:MCB_OWNER], MCB_OWNER_FREE
+.tsr_skip_env:
+    pop es
+.tsr_resize_blk:
+    mov ax, cx
+    dec ax
+    mov es, ax
+    mov bx, [cs:term_tsr_paras]
+    cmp bx, [es:MCB_SIZE]
+    jae .tsr_done_shrink
+    mov dx, [es:MCB_SIZE]
+    sub dx, bx
+    cmp dx, 2
+    jb .tsr_done_shrink
+    dec dx
+    mov al, [es:MCB_TYPE]
+    mov [es:MCB_SIZE], bx
+    mov byte [es:MCB_TYPE], MCB_SIG_CONT
+    mov si, cx
+    add si, bx
+    mov es, si
+    mov [es:MCB_TYPE], al
+    mov word [es:MCB_OWNER], MCB_OWNER_FREE
+    mov [es:MCB_SIZE], dx
+    mov dword [es:MCB_NAME], 0
+    mov dword [es:MCB_NAME + 4], 0
+.tsr_done_shrink:
+    call mcb_coalesce_all
+
+.restore_parent:
+    ; Activate Parent PSP DI, restore Parent DTA & Parent SS:SP!
+    mov [ds:LS_CUR_PSP], di
+    mov es, di
+    mov ax, [es:0x0038]
+    mov [ds:LS_CUR_DTA_OFF], ax
+    mov ax, [es:0x003A]
+    mov [ds:LS_CUR_DTA_SEG], ax
+    mov al, [es:0x003C]
+    mov [cs:dpmi_auto_suppress], al     ; Restore parent's DPMI-auto-suppress state
+
+    cli
+    mov ss, [es:0x0030]
+    mov sp, [es:0x002E]
+    mov bp, sp
+    mov word [ss:bp + FR_AX], 0
+    and byte [ss:bp + FR_FLAGS], 0xFE   ; CF = 0 on return from EXEC!
+    pop bp
+    pop ax
+    pop bx
+    pop cx
+    pop dx
+    pop si
+    pop di
+    pop ds
+    pop es
+    iret
+
+.ignore_shell_exit:
+    jmp .exit_ok
+
+.fn_4d_wait_rc:
+    mov ax, LOW_STUB_SEG
+    mov ds, ax
+    mov ax, [ds:LS_LAST_RC]
+    mov word [ds:LS_LAST_RC], 0
+    mov [ss:bp + FR_AX], ax
+    jmp .exit_ok
+
+; =============================================================================
+; Internal Helpers for EXEC, Character Device Open, BCD, and PSP Creation
+; =============================================================================
+bcd_to_bin:
+    push cx
+    mov cl, al
+    and al, 0x0F
+    shr cl, 4
+    imul cx, 10
+    add al, cl
+    pop cx
+    ret
+
+check_char_device_open:
+    ; Checks if DS:DX matches 'CON', 'NUL', 'AUX', 'PRN', or 'EMMXXXX0'!
+    ; If so, allocates a user JFT handle pointing to SFT 0..3 and returns CF=0, BX=handle!
+    push ax
+    push cx
+    push dx
+    push si
+    push di
+    push es
+
+    ; Find last '\' or ':' in DS:DX
+    mov si, dx
+    mov di, dx
+.sc_p:
+    mov al, [ds:si]
+    test al, al
+    jz .got_base
+    cmp al, '\'
+    je .set_b
+    cmp al, '/'
+    je .set_b
+    cmp al, ':'
+    jne .nx_c
+.set_b:
+    lea di, [si + 1]
+.nx_c:
+    inc si
+    jmp .sc_p
+
+.got_base:
+    mov si, di
+    mov di, fat_name11
+    call fat_format_component
+
+    ; Compare CS:fat_name11 (first 8 chars) against CON, NUL, AUX, PRN, EMMXXXX0
+    mov dl, 0                   ; SFT 0 = CON
+    cmp dword [cs:fat_name11], 'CON '
+    jne .chk_nul
+    cmp dword [cs:fat_name11 + 4], '    '
+    je .match_sft
+.chk_nul:
+    mov dl, 3                   ; SFT 3 = NUL
+    cmp dword [cs:fat_name11], 'NUL '
+    jne .chk_emm
+    cmp dword [cs:fat_name11 + 4], '    '
+    je .match_sft
+.chk_emm:
+    ; Only match 'EMMXXXX0' if EMS 4.0 is enabled!
+    push ds
+    mov ax, LOW_STUB_SEG
+    mov ds, ax
+    mov al, [ds:LS_EMS_ENABLED]
+    pop ds
+    test al, al
+    jz .chk_cd_dev
+    cmp dword [cs:fat_name11], 'EMMX'
+    jne .chk_cd_dev
+    cmp dword [cs:fat_name11 + 4], 'XXX0'
+    je .match_sft
+
+.chk_cd_dev:
+    ; Also match JLITCD.SYS device name (e.g. 'JLITCD01' or /D: custom name)!
+    push ds
+    mov ax, LOW_STUB_SEG
+    mov ds, ax
+    cmp byte [ds:LS_CD_LOADED], 1
+    jne .no_cd_dev
+    mov ds, [ds:LS_CD_DEV_SEG]
+    mov eax, [ds:0x000A]
+    cmp eax, [cs:fat_name11 + 0]
+    jne .no_cd_dev
+    mov eax, [ds:0x000E]
+    cmp eax, [cs:fat_name11 + 4]
+    pop ds
+    je .match_sft
+    jmp .not_dev
+.no_cd_dev:
+    pop ds
+
+.not_dev:
+    pop es
+    pop di
+    pop si
+    pop dx
+    pop cx
+    pop ax
+    stc
+    ret
+
+.match_sft:
+    push ds
+    mov ax, LOW_STUB_SEG
+    mov ds, ax
+    mov ds, [ds:LS_CUR_PSP]
+    xor bx, bx
+.f_j:
+    cmp bx, 20
+    jae .no_j
+    cmp byte [ds:0x0018 + bx], 0xFF
+    je .ok_j
+    inc bx
+    jmp .f_j
+.ok_j:
+    mov [ds:0x0018 + bx], dl
+    movzx si, dl
+    shl si, 5
+    mov es, [cs:sft_seg]
+    inc word [es:si + SFT_REF_COUNT]
+    pop ds
+    pop es
+    pop di
+    pop si
+    pop dx
+    pop cx
+    pop ax
+    clc
+    ret
+.no_j:
+    pop ds
+    jmp .not_dev
+
+update_cwd_display_str:
+    ; Updates active volume's 66-byte CWD string (handling \, ., .., and relative subdirs)
+    push ax
+    push bx
+    push si
+    push di
+    call fat_get_active_cwd_ptr ; BX -> CS:vol_cwd_a or CS:vol_cwd_c
+    mov si, [ss:bp + FR_DX]
+    cmp byte [ds:si + 1], ':'
+    jne .chk_root
+    add si, 2
+.chk_root:
+    cmp byte [ds:si], '\'
+    je .reset_root
+    cmp byte [ds:si], '/'
+    jne .comp_lp
+.reset_root:
+    mov byte [cs:bx], 0
+.sk_lead:
+    cmp byte [ds:si], '\'
+    je .adv_lead
+    cmp byte [ds:si], '/'
+    jne .comp_lp
+.adv_lead:
+    inc si
+    jmp .sk_lead
+
+.comp_lp:
+    mov al, [ds:si]
+    test al, al
+    jz .done
+    cmp al, '.'
+    jne .append_comp
+    mov al, [ds:si + 1]
+    cmp al, '.'
+    je .chk_dd
+    cmp al, 0
+    je .skip_dot
+    cmp al, '\'
+    je .skip_dot
+    cmp al, '/'
+    je .skip_dot
+    jmp .append_comp
+.skip_dot:
+    inc si
+    jmp .skip_sep
+.chk_dd:
+    mov al, [ds:si + 2]
+    cmp al, 0
+    je .do_dd
+    cmp al, '\'
+    je .do_dd
+    cmp al, '/'
+    jne .append_comp
+.do_dd:
+    add si, 2
+    mov di, bx
+.find_end_dd:
+    cmp byte [cs:di], 0
+    je .scan_back_dd
+    inc di
+    jmp .find_end_dd
+.scan_back_dd:
+    cmp di, bx
+    jbe .zero_dd
+    dec di
+    cmp byte [cs:di], '\'
+    jne .scan_back_dd
+.zero_dd:
+    mov byte [cs:di], 0
+    jmp .skip_sep
+
+.append_comp:
+    mov di, bx
+.find_end_ap:
+    cmp byte [cs:di], 0
+    je .at_end_ap
+    inc di
+    jmp .find_end_ap
+.at_end_ap:
+    cmp di, bx
+    je .cp_ch
+    mov byte [cs:di], '\'
+    inc di
+.cp_ch:
+    mov al, [ds:si]
+    test al, al
+    jz .term_ap
+    cmp al, '\'
+    je .term_ap
+    cmp al, '/'
+    je .term_ap
+    call to_upper_al
+    mov [cs:di], al
+    inc si
+    inc di
+    jmp .cp_ch
+.term_ap:
+    mov byte [cs:di], 0
+
+.skip_sep:
+    cmp byte [ds:si], '\'
+    je .adv_sep
+    cmp byte [ds:si], '/'
+    jne .comp_lp
+.adv_sep:
+    inc si
+    jmp .comp_lp
+
+.done:
+    pop di
+    pop si
+    pop bx
+    pop ax
+    ret
+
+extract_exec_mcb_name:
+    push ax
+    push cx
+    push si
+    push di
+    mov si, exec_path_buf
+    mov di, si
+.find_base:
+    mov al, [cs:si]
+    test al, al
+    jz .copy8
+    cmp al, '\'
+    je .mark
+    cmp al, '/'
+    je .mark
+    cmp al, ':'
+    jne .nx
+.mark:
+    lea di, [si + 1]
+.nx:
+    inc si
+    jmp .find_base
+.copy8:
+    mov si, di
+    mov di, exec_mcb_name
+    mov cx, 8
+.c8:
+    mov al, [cs:si]
+    test al, al
+    jz .pad
+    cmp al, '.'
+    je .pad
+    mov [cs:di], al
+    inc si
+    inc di
+    loop .c8
+    jmp .out
+.pad:
+    jcxz .out
+.p_lp:
+    mov byte [cs:di], ' '
+    inc di
+    loop .p_lp
+.out:
+    pop di
+    pop si
+    pop cx
+    pop ax
+    ret
+
+exec_build_child_env:
+    ; Copies source environment (exec_req_env or parent PSP[0x2C] or LS_MASTER_ENV_SEG)
+    ; into a new UMB (preferred, 0 B low RAM!) or low MCB, appending \0\1\0 + exec_path_buf!
+    pushad
+    push ds
+    push es
+
+    mov ax, [cs:exec_req_env]
+    test ax, ax
+    jnz .got_src_env
+    mov bx, LOW_STUB_SEG
+    mov ds, bx
+    mov es, [ds:LS_CUR_PSP]
+    mov ax, [es:0x002C]
+    test ax, ax
+    jnz .got_src_env
+    mov ax, [ds:LS_MASTER_ENV_SEG]
+
+.got_src_env:
+    mov [cs:tmp_src_env], ax
+    ; Allocate 32 paragraphs (512 bytes) in UMB first, falling back to Low RAM!
+    mov cx, 32
+    mov dx, MCB_OWNER_DOS
+    call alloc_sys_umb_or_low
+    mov [cs:exec_env_seg], ax
+
+    mov es, ax
+    xor di, di
+    mov ax, [cs:tmp_src_env]
+    test ax, ax
+    jz .empty_env
+    mov ds, ax
+    xor si, si
+    mov cx, 420
+.cp_env:
+    lodsb
+    stosb
+    test al, al
+    jnz .nx_ch
+    cmp byte [ds:si], 0
+    je .end_vars
+.nx_ch:
+    loop .cp_env
+.empty_env:
+    xor al, al
+    stosb
+.end_vars:
+    xor al, al
+    stosb                       ; Second NUL terminating env vars
+    mov ax, 0x0001              ; Word count = 1 (argv[0] follows!)
+    stosw
+    ; Append full canonical path ("X:\[cwd\]exec_path_buf") for argv[0] (DOS/4GW!)
+    cmp byte [cs:exec_path_buf + 1], ':'
+    je .cp_prog_chk_rel
+    mov al, [cs:active_vol_idx]
+    add al, 'A'
+    stosb
+    mov al, ':'
+    stosb
+    cmp byte [cs:exec_path_buf], '\'
+    je .cp_prog
+    mov al, '\'
+    stosb
+    ; Insert current directory if non-empty!
+    call fat_get_active_cwd_ptr
+    cmp byte [cs:bx], 0
+    je .cp_prog
+    mov si, bx
+.cp_cwd_env:
+    mov al, [cs:si]
+    test al, al
+    jz .end_cwd_env
+    stosb
+    inc si
+    jmp .cp_cwd_env
+.end_cwd_env:
+    mov al, '\'
+    stosb
+    jmp .cp_prog
+
+.cp_prog_chk_rel:
+    ; Has "C:" prefix — check if "C:FOO.EXE" vs "C:\FOO.EXE"
+    jmp .cp_prog
+
+.cp_prog:
+    mov si, exec_path_buf
+.cp_p_lp:
+    mov al, [cs:si]
+    stosb
+    inc si
+    test al, al
+    jnz .cp_p_lp
+
+    pop es
+    pop ds
+    popad
+    ret
+
+exec_stamp_mcb_owners:
+    push ax
+    push bx
+    push si
+    push di
+    push es
+    mov bx, [cs:exec_psp_seg]
+    mov ax, [cs:exec_env_seg]
+    test ax, ax
+    jz .stamp_main
+    dec ax
+    mov es, ax
+    mov [es:MCB_OWNER], bx
+    mov eax, [cs:exec_mcb_name + 0]
+    mov [es:MCB_NAME + 0], eax
+    mov eax, [cs:exec_mcb_name + 4]
+    mov [es:MCB_NAME + 4], eax
+.stamp_main:
+    mov ax, bx
+    dec ax
+    mov es, ax
+    mov [es:MCB_OWNER], bx
+    mov eax, [cs:exec_mcb_name + 0]
+    mov [es:MCB_NAME + 0], eax
+    mov eax, [cs:exec_mcb_name + 4]
+    mov [es:MCB_NAME + 4], eax
+    pop es
+    pop di
+    pop si
+    pop bx
+    pop ax
+    ret
+
+exec_init_child_psp:
+    pushad
+    push ds
+    push es
+
+    mov es, [cs:exec_psp_seg]
+    xor di, di
+    mov cx, 128
+    xor ax, ax
+    rep stosw
+
+    ; +00h: INT 20h (CD 20)
+    mov word [es:0x0000], 0x20CD
+    ; +02h: Segment of top of conventional memory
+    mov bx, LOW_STUB_SEG
+    mov ds, bx
+    mov ax, [ds:LS_BRIDGE_MCB_SEG]
+    mov [es:0x0002], ax
+    ; +05h: Far call to DOS dispatcher (EA 58 01 61 00 -> 0061:0158)
+    mov byte [es:0x0005], 0x9A
+    mov word [es:0x0006], 0x0158
+    mov word [es:0x0008], LOW_STUB_SEG
+
+    ; +0Ah..15h: Saved INT 22h, 23h, 24h vectors from IVT
+    push ds
+    xor bx, bx
+    mov ds, bx
+    mov eax, [ds:0x22 * 4]
+    mov [es:0x000A], eax
+    mov eax, [ds:0x23 * 4]
+    mov [es:0x000E], eax
+    mov eax, [ds:0x24 * 4]
+    mov [es:0x0012], eax
+    pop ds
+
+    ; +16h: Parent PSP segment
+    mov ax, [ds:LS_CUR_PSP]
+    mov [es:0x0016], ax
+
+    ; +18h: JFT (inherit parent's open handles!)
+    call psp_init_jft
+    test ax, ax
+    jz .no_inherit
+    push ds
+    mov ds, ax                  ; Parent PSP
+    mov si, 0x0018
+    mov di, 0x0018
+    mov cx, 20
+.inh_lp:
+    lodsb
+    mov [es:di], al
+    inc di
+    cmp al, 0xFF
+    je .inh_nx
+    push es
+    movzx bx, al
+    shl bx, 5
+    mov es, [cs:sft_seg]
+    inc word [es:bx + SFT_REF_COUNT]
+    pop es
+.inh_nx:
+    loop .inh_lp
+    pop ds
+
+.no_inherit:
+    ; +2Ch: Environment segment
+    mov ax, [cs:exec_env_seg]
+    mov [es:0x002C], ax
+
+    ; +50h: INT 21h / RETF (CD 21 CB)
+    mov word [es:0x0050], 0x21CD
+    mov byte [es:0x0052], 0xCB
+
+    ; +80h: Copy 128-byte command tail from [exec_tail_seg : exec_tail_off]
+    mov ax, [cs:exec_tail_seg]
+    test ax, ax
+    jz .empty_tail
+    mov ds, ax
+    mov si, [cs:exec_tail_off]
+    mov di, 0x0080
+    movzx cx, byte [ds:si]
+    cmp cl, 126
+    jbe .tail_ok
+    mov cl, 126
+.tail_ok:
+    inc cx                      ; Include length byte
+    rep movsb
+    mov byte [es:di], 0x0D
+    jmp .done
+.empty_tail:
+    mov word [es:0x0080], 0x0D00
+
+.done:
+    pop es
+    pop ds
+    popad
+    ret
+
+; --- INT 21h / EXEC State in HMA ---
+pending_ext_key     db 0
+exec_subfn          db 0
+dpmi_auto_suppress  db 0
+exec_child_ext      db 0
+term_is_tsr         db 0
+term_tsr_paras      dw 0
+alloc_best_sz       dw 0
+alloc_max_free      dw 0
+tmp_umb_max         dw 0
+tmp_open_mode       db 0
+tmp_open_attr       db 0
+tmp_open_time       dw 0
+tmp_open_date       dw 0
+exec_req_env        dw 0
+exec_tail_off       dw 0
+exec_tail_seg       dw 0
+exec_env_seg        dw 0
+exec_psp_seg        dw 0
+tmp_src_env         dw 0
+mz_load_seg         dw 0
+mz_reloc_fac        dw 0
+mz_base_paras       dw 0
+mz_min_paras        dw 0
+exec_init_ss        dw 0
+exec_init_sp        dw 0
+exec_init_cs        dw 0
+exec_init_ip        dw 0
+
+align 4
+ren_old_lba         dd 0
+ren_old_off         dw 0
+ren_old_vol         db 0
+                    db 0
+exec_file_size      dd 0
+mz_hdr_bytes        dd 0
+mz_img_bytes        dd 0
+mz_reloc_pair       dd 0
+
+exec_mcb_name       times 8 db ' '
+exec_path_buf       times 68 db 0
+exec_mz_hdr         times 32 db 0

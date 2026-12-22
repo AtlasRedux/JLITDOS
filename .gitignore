@@ -1,0 +1,24 @@
+# Build outputs & disk images
+build/
+*.img
+*.iso
+*.vhd
+*.log
+*.ppm
+*.png
+
+# Python caches
+__pycache__/
+*.pyc
+
+# Bundled local third-party toolchains / emulators (not tracked in source)
+tools/7zip/
+tools/nasm/
+tools/qemu/
+
+# Local machine-specific test scripts
+tools/test_doom2.py
+tools/verify_86box.py
+tools/verify_86box_matrix.py
+run_86box.bat
+run_installer_86box.bat
