@@ -1,6 +1,6 @@
 # About JLITDOS 6.22
 
-JLITDOS is a clean-room, MS-DOS 6.22 compatible operating system written from scratch in NASM assembly, built specifically for DOS gaming.
+JLITDOS is an MS-DOS 6.22 compatible operating system written from scratch in NASM assembly, built specifically for DOS gaming.
 
 **Alpha warning:** JLITDOS is still very much in alpha. Even though it already runs some fairly demanding mid-to-late 1990s commercial DOS games, a lot of legacy MS-DOS behavior is still untested or unimplemented. Do not treat it as a finished replacement for MS-DOS, and keep backups of anything important.
 
@@ -24,8 +24,8 @@ JLITDOS tries to solve that at the OS level:
    - JLITDOS has a built-in 32-bit DPMI 0.9 host for native 32-bit tools.
    - In the default `DPMI AUTO` mode, the loader checks executables at `INT 21h AX=4B00h` and automatically hides the built-in DPMI host when a game ships with its own extender (DOS/4GW, CWSDPMI, PMODE/W, CauseWay, Phar Lap), then restores it on exit. You can still force `DPMI ON` or `DPMI OFF` manually.
 
-4. **100% clean-room and redistributable**
-   - Everything (bootloaders, kernel, FAT12/FAT16, ISO-9660, ATAPI CD-ROM, VBE, mouse, Sound Blaster init, keyboard layouts, shell, installer, utilities, and test games) is written from scratch in NASM assembly against public hardware and API specifications.
+4. **Written from scratch and redistributable**
+   - Everything (bootloaders, kernel, FAT12/FAT16, ISO-9660, ATAPI CD-ROM, VBE, mouse, Sound Blaster init, keyboard layouts, shell, installer, text editor, utilities, and test games) is written from scratch in NASM assembly against public hardware and API specifications.
 
 5. **Single 1.44 MB floppy or bootable ISO**
    - Builds into both a 1.44 MB FAT12 setup floppy (`jlitdos_setup_144m.img`) and an El Torito bootable CD-ROM (`jlitdos_setup.iso`) with a blue-screen TUI installer (`SETUP.EXE`) that partitions, formats FAT16, installs the full stack, and configures your keyboard layout.
@@ -46,7 +46,7 @@ JLITDOS tries to solve that at the OS level:
 
 ### Shell, installer and utilities
 - **`COMMAND.COM` (UMB):** `DIR`, `CD`, `MD`, `RD`, `COPY` (including directory targets), `DEL`, `REN`, `TYPE`, `CLS`, `SET`, `PATH`, `PROMPT`, `MEM /C`, `VER`, `LH`/`LOADHIGH`, `DPMI`, and a UMB-backed batch engine (`CALL`, `GOTO :label`, `IF [NOT] EXIST / ERRORLEVEL / ==`, `%0-%9`, `%VAR%`).
-- **Installer and disk tools:** `SETUP.EXE`, `SYS.COM`, `XCOPY.COM`, `DELTREE.COM`, `CHKDSK.COM` (with `/F` repair).
+- **Installer, editor and disk tools:** `SETUP.EXE`, `SYS.COM`, `EDIT.COM`, `XCOPY.COM`, `DELTREE.COM`, `CHKDSK.COM` (with `/F` repair).
 - **Diagnostics and built-in games:** `SELFTEST.COM`, `VBETEST.COM`, `SBTEST.COM`, `CDTEST.COM`, `DPMITEST.EXE`, `STARBLIT.EXE` (256-color SVGA), and `STARBL32.EXE` (32-bit TrueColor LFB).
 
 ## Commercial games tested so far (alpha)

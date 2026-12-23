@@ -882,6 +882,12 @@ run_full_installation:
     call copy_rel_file_to_c
     jc near .fail
 
+    mov ax, 72
+    mov si, st_step_dos
+    mov bx, rel_edit_com
+    call copy_rel_file_to_c
+    jc near .fail
+
     cmp byte [opt_drivers], 1
     jne .chk_utils
 
@@ -2350,6 +2356,7 @@ rel_keyb_com    db 'DOS\KEYB.COM', 0
 rel_xcopy_com   db 'DOS\XCOPY.COM', 0
 rel_deltree_com db 'DOS\DELTREE.COM', 0
 rel_chkdsk_com  db 'DOS\CHKDSK.COM', 0
+rel_edit_com    db 'DOS\EDIT.COM', 0
 rel_jlitvbe     db 'DOS\JLITVBE.SYS', 0
 rel_jlitmous    db 'DOS\JLITMOUS.SYS', 0
 rel_jlitsb      db 'DOS\JLITSB.SYS', 0
