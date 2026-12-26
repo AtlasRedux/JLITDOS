@@ -21,8 +21,25 @@
 start:
     cld
     mov ax, cs
+    dec ax
+    mov es, ax
+    mov bx, sys_stack_top
+    add bx, 15
+    shr bx, 4
+    cmp [es:MCB_SIZE], bx
+    jae .mcb_ok
+    mov ax, cs
+    mov ds, ax
+    mov dx, msg_err_oom
+    mov ah, 0x09
+    int 0x21
+    mov ax, 0x4C08
+    int 0x21
+.mcb_ok:
+    mov ax, cs
     mov ds, ax
     mov es, ax
+    mov sp, sys_stack_top
 
     ; Compute 512-byte physically-aligned DMA segment for BIOS INT 13h
     movzx eax, ax
@@ -117,18 +134,30 @@ start:
     jne near .err_unfmt
 
     mov si, 0x01BE
+    xor di, di                  ; Fallback first FAT16 partition entry
     mov cx, 4
 .pt_scan:
     mov al, [es:si + 4]
     cmp al, 0x06
-    je .pt_ok
+    je .pt_cand
     cmp al, 0x04
-    je .pt_ok
+    je .pt_cand
     cmp al, 0x0E
+    jne .pt_nx
+.pt_cand:
+    cmp dword [es:si + 8], 0
+    je .pt_nx
+    cmp byte [es:si], 0x80
     je .pt_ok
+    test di, di
+    jnz .pt_nx
+    mov di, si
+.pt_nx:
     add si, 16
     loop .pt_scan
-    jmp .err_unfmt
+    test di, di
+    jz .err_unfmt
+    mov si, di
 
 .pt_ok:
     mov eax, [es:si + 8]
@@ -155,13 +184,21 @@ start:
     mov byte [existing_vbr + 0x24], 0x80
 
 .merge_and_write_vbr:
-    ; Preserve existing BPB (bytes 0x0B..0x3D) onto template_vbr!
+    ; Preserve existing BPB onto template_vbr!
+    ; Copy full Extended BPB (0x0B..0x3D) only when EBPB signature 0x29 is present;
+    ; otherwise copy standard DOS 3.x BPB (0x0B..0x23) so boot code isn't copied into EBPB!
     push cs
     pop es
     mov si, existing_vbr + 0x0B
     mov di, template_vbr + 0x0B
+    mov cx, (0x24 - 0x0B)
+    cmp byte [existing_vbr + 0x26], 0x29
+    jne .cp_bpb
     mov cx, (0x3E - 0x0B)
+.cp_bpb:
     rep movsb
+    mov al, [bios_drv]
+    mov [template_vbr + 0x24], al
     mov word [template_vbr + 510], 0xAA55
 
     ; Copy merged template_vbr into [dma_seg:0000] and write to [vbr_lba]
@@ -306,6 +343,43 @@ transfer_sys_file:
     mov al, [src_drv]
     mov [si], al
 .open_s:
+    ; Never copy a file onto itself (e.g. SYS C: while src_drv=='C' -> C:\JLITKERN.SYS)!
+    push si
+    mov di, dst_file_buf
+.cmp_self:
+    mov al, [si]
+    mov ah, [di]
+    cmp al, 'a'
+    jb .u1
+    cmp al, 'z'
+    ja .u1
+    sub al, 32
+.u1:
+    cmp ah, 'a'
+    jb .u2
+    cmp ah, 'z'
+    ja .u2
+    sub ah, 32
+.u2:
+    cmp al, ah
+    jne .not_self
+    test al, al
+    jz .is_self
+    inc si
+    inc di
+    jmp .cmp_self
+.is_self:
+    pop si
+    mov ax, 0x4300
+    int 0x21
+    jnc .self_ok
+    add bx, 2
+    jmp .find_src
+.self_ok:
+    clc
+    ret
+.not_self:
+    pop si
     mov ax, 0x3D00
     int 0x21
     jnc .got_src
@@ -405,6 +479,7 @@ probe_hdd_80:
 read_sec_dma:
     pushad
     push es
+    mov bp, sp
     cmp byte [has_lba], 1
     jne .chs
     mov word [dap + 0], 0x0010
@@ -419,6 +494,7 @@ read_sec_dma:
     mov dl, [bios_drv]
     int 0x13
     jnc .ok
+    mov eax, [ss:bp + 30]
 .chs:
     xor edx, edx
     movzx ecx, word [spt]
@@ -428,6 +504,8 @@ read_sec_dma:
     xor edx, edx
     movzx ebx, word [heads]
     div ebx
+    cmp eax, 1024
+    jae .err
     mov dh, dl
     mov ch, al
     shl ah, 6
@@ -452,6 +530,7 @@ read_sec_dma:
 write_sec_dma:
     pushad
     push es
+    mov bp, sp
     cmp byte [has_lba], 1
     jne .chs
     mov word [dap + 0], 0x0010
@@ -467,6 +546,7 @@ write_sec_dma:
     mov dl, [bios_drv]
     int 0x13
     jnc .ok
+    mov eax, [ss:bp + 30]
 .chs:
     xor edx, edx
     movzx ecx, word [spt]
@@ -476,6 +556,8 @@ write_sec_dma:
     xor edx, edx
     movzx ebx, word [heads]
     div ebx
+    cmp eax, 1024
+    jae .err
     mov dh, dl
     mov ch, al
     shl ah, 6
@@ -505,6 +587,7 @@ msg_err_io      db 'Disk I/O error reading or writing target boot sector.', 13, 
 msg_err_unfmt   db 'Target drive does not contain a formatted FAT16/FAT12 partition.', 13, 10, '$'
 msg_err_tpl     db 'Cannot find BOOT16.BIN / BOOT12.BIN in \INSTALL\.', 13, 10, '$'
 msg_err_cpy     db 'Unable to copy JLITKERN.SYS or COMMAND.COM to target drive.', 13, 10, '$'
+msg_err_oom     db 'Insufficient memory to run SYS.', 13, 10, '$'
 msg_ok          db 'System transferred', 13, 10, '$'
 
 p_b16_1         db '?:\INSTALL\BOOT16.BIN', 0
@@ -547,7 +630,9 @@ dst_file_buf    times 32 db 0
 existing_vbr    times 512 db 0
 template_vbr    times 512 db 0
 
-align 16
-bss_base:
-dma_raw         equ bss_base
-copy_chunk      equ (bss_base + 1024)
+section .bss
+alignb 16
+dma_raw         resb 1024
+copy_chunk      resb 4096
+sys_stack       resb 512
+sys_stack_top:

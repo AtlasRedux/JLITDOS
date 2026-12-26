@@ -97,6 +97,14 @@
 %define ERR_CURRENT_DIR         0x10
 %define ERR_NOT_SAME_DEV        0x11
 %define ERR_NO_MORE_FILES       0x12
+%define ERR_WRITE_PROTECT       0x13
+%define ERR_BAD_UNIT            0x14
+%define ERR_NOT_READY           0x15
+%define ERR_BAD_COMMAND         0x16
+%define ERR_CRC                 0x17
+%define ERR_READ_FAULT          0x1E
+%define ERR_GEN_FAILURE         0x1F
+%define ERR_FILE_EXISTS         0x50
 
 ; --- System File Table (SFT) Entry (32 bytes compact internal) ---
 %define MAX_SFT_ENTRIES         48
@@ -186,7 +194,17 @@
 %define LS_DYN_INT_VEC          0x00DE  ; byte Dynamic RM interrupt vector for DPMI reflection
 %define LS_KEYB_SEG             0x00E0  ; word UMB segment of resident JLITKEYB.SYS (0 if absent)
 %define LS_KEYB_SET_OFF         0x00E2  ; word Far entry offset inside JLITKEYB.SYS for KEYB.COM
+%define LS_VBE_ACTIVE           0x00E4  ; byte 1 while an SVGA VBE mode (>= 0x100) is active
 %define LS_CALL_DYN_INT         0x0294  ; Far call: executes INT [LS_DYN_INT_VEC] from <640 KB + A20
+%define LS_CPM_CALL5            0x0360  ; CP/M CALL 5 stack-frame converter -> INT 21h
+%define LS_CALL_FAR_IRET        0x037C  ; Far call with IRET frame to [LS_DRV_CALL_PTR] + A20
+%define LS_TRAMP_INT25          0x0386  ; A20-safe INT 25h Absolute Disk Read trampoline
+%define LS_TRAMP_INT26          0x0392  ; A20-safe INT 26h Absolute Disk Write trampoline
+%define LS_CASEMAP_FAR          0x03A0  ; Far callable DOS Country Case-Map routine (AH=38h +12h)
+
+; Pre-allocated <640 KB DMA-safe Disk I/O Scratch Area at top of LOW_STUB_SEG:
+%define LS_BIOS_DAP             0x03D0  ; 16-byte INT 13h LBA Disk Address Packet (0x03D0..0x03DF)
+%define LS_BIOS_SEC_BUF         0x03E0  ; 512-byte INT 13h sector bounce/cache buffer (0x03E0..0x05DF)
 
 ; Fixed HMA Entry Jump Vector Offsets (Segment FFFFh)
 %define HMA_VEC_INIT            0x0010
@@ -201,5 +219,7 @@
 %define HMA_VEC_DPMI            0x002B
 %define HMA_VEC_INT23           0x002E
 %define HMA_VEC_INT24           0x0031
+%define HMA_VEC_INT25           0x0034
+%define HMA_VEC_INT26           0x0037
 
 %endif ; JLITDOS_DEFS_INC

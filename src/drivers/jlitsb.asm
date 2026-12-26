@@ -45,15 +45,19 @@ dev_interrupt:
     mov es, [cs:req_ptr_seg]
     mov bx, [cs:req_ptr_off]
     cmp byte [es:bx + 2], 0
-    jne .done
+    jne .unk
     call sb_driver_init
+    mov word [cs:dev_header + 4], 0
     mov es, [cs:req_ptr_seg]
     mov bx, [cs:req_ptr_off]
     ; Return Break Offset = 0x0000 -> Kernel frees entire UMB block (0 Bytes Resident!)
     mov word [es:bx + 0x0E], 0x0000
     mov [es:bx + 0x10], cs
-.done:
     mov word [es:bx + 3], 0x0100
+    jmp short .ret
+.unk:
+    mov word [es:bx + 3], 0x8103
+.ret:
     pop bx
     pop es
     pop ds
@@ -164,12 +168,14 @@ sb_driver_init:
     call probe_legacy_sb_irq_f2
 
 .init_mixer_vols:
-    ; Set crisp Master (0x22), Voice/PCM (0x04), and FM (0x26) stereo levels = 0xEE
+    ; Set crisp Master (0x22), Voice/PCM (0x04), FM (0x26), and CD Audio (0x28) levels = 0xEE
     mov ax, 0xEE22
     call sb_mixer_write
     mov ax, 0xEE04
     call sb_mixer_write
     mov ax, 0xEE26
+    call sb_mixer_write
+    mov ax, 0xEE28
     call sb_mixer_write
 
     ; Store detected parameters in JLITDOS Low Stub
@@ -298,7 +304,9 @@ probe_opl_fm:
     and al, 0x06
     jnz .no_opl
     mov byte [opl_ver], 3
-    ; Enable OPL3 Mode (Bank 1 0x38A/0x38B reg 0x05 = 0x01)
+    ; Leave OPL3 Bank 1 reg 0x05 = 0x00 (OPL2 compatibility mode NEW=0) so pure AdLib/OPL2
+    ; games (which write C0h..C8h with speaker bits 4..5 == 0) are never muted on YMF262!
+    ; OPL3-aware games enable reg 0x05 = 0x01 themselves during sound setup.
     mov dx, 0x038A
     mov al, 0x05
     out dx, al
@@ -307,7 +315,7 @@ probe_opl_fm:
     in al, dx
     loop .od1
     inc dx
-    mov al, 0x01
+    xor al, al
     out dx, al
 .no_opl:
     ret
@@ -433,50 +441,101 @@ inject_blaster_env:
     pushad
     push es
 
-    ; Patch blaster_str with detected hex port, IRQ, DMA8, DMA16, and Type
+    ; Build "BLASTER=Axxx Ixx Dx [Hx] [P330|P300] Tx" dynamically in CS:blaster_dyn_buf!
+    push cs
+    pop es
+    mov di, blaster_dyn_buf
+    cld
+    mov si, str_blaster_head
+    mov cx, 9                   ; "BLASTER=A"
+    rep movsb
+
+    ; 3-digit hex base port (e.g. 220, 240)
     mov ax, [sb_base]
-    shr ax, 4
+    mov cl, ah
+    and cl, 0x0F
+    add cl, '0'
+    mov al, cl
+    stosb
+    mov ax, [sb_base]
+    shr al, 4
+    add al, '0'
+    stosb
+    mov ax, [sb_base]
     and al, 0x0F
     add al, '0'
-    mov [blaster_port_digit], al
+    stosb
 
-    mov al, [sb_irq]
+    ; " I" + 1- or 2-digit decimal IRQ (supports IRQ 10 / 11 properly!)
+    mov ax, 'I' * 256 + ' '
+    stosw
+    movzx ax, byte [sb_irq]
     cmp al, 10
-    jae .irq10
+    jb .irq_1d
+    mov bl, 10
+    div bl
     add al, '0'
-    mov [blaster_irq_chr], al
-    jmp .set_d
-.irq10:
-    mov byte [blaster_irq_chr], '5'     ; fallback single digit if needed, or handle 10
+    stosb
+    mov al, ah
+.irq_1d:
+    add al, '0'
+    stosb
 
-.set_d:
+    ; " D" + 8-bit DMA
+    mov ax, 'D' * 256 + ' '
+    stosw
     mov al, [sb_dma8]
     add al, '0'
-    mov [blaster_dma_chr], al
+    stosb
+
+    ; If SB16 (DSP >= 4.00): append " Hx" + optional " P330"/" P300" (only if MPU-401 responds!) + " T6"
     cmp byte [sb_ver + 1], 4
-    jb .sbpro_blaster
-    mov byte [blaster_tail_str + 0], ' '
-    mov byte [blaster_tail_str + 1], 'H'
+    jb .fmt_sb_legacy
+    mov ax, 'H' * 256 + ' '
+    stosw
     mov al, [sb_dma16]
     add al, '0'
-    mov [blaster_tail_str + 2], al
-    mov dword [blaster_tail_str + 3], ' P33'
-    mov dword [blaster_tail_str + 7], '0 T6'
-    mov byte [blaster_tail_str + 11], 0
-    jmp .write_m_env
-.sbpro_blaster:
-    ; Sound Blaster Pro (DSP 3.xx -> T4) or SB 2.0 (DSP 2.xx -> T3): 8-bit DMA only
-    mov al, '3'
-    cmp byte [sb_ver + 1], 3
-    jb .got_t_ch
-    mov al, '4'
-.got_t_ch:
-    mov byte [blaster_tail_str + 0], ' '
-    mov byte [blaster_tail_str + 1], 'T'
-    mov [blaster_tail_str + 2], al
-    mov byte [blaster_tail_str + 3], 0
+    stosb
+
+    ; Probe MPU-401 status port at 0x331, then 0x301 (non-floating != 0xFF)
+    mov dx, 0x0331
+    in al, dx
+    cmp al, 0xFF
+    jne .emit_p330
+    mov dx, 0x0301
+    in al, dx
+    cmp al, 0xFF
+    je .emit_t6
+    mov dword [es:di], ' P30'
+    mov byte  [es:di + 4], '0'
+    add di, 5
+    jmp short .emit_t6
+.emit_p330:
+    mov dword [es:di], ' P33'
+    mov byte  [es:di + 4], '0'
+    add di, 5
+.emit_t6:
+    mov dword [es:di], ' T6'
+    add di, 3
+    jmp short .write_m_env
+
+.fmt_sb_legacy:
+    mov ax, 'T' * 256 + ' '
+    stosw
+    mov al, '1'                 ; SB 1.x = T1
+    cmp byte [sb_ver + 1], 2
+    jb .st_t
+    mov al, '3'                 ; SB 2.0 = T3
+    je .st_t
+    mov al, '4'                 ; SB Pro 2 (DSP 3.xx) = T4
+.st_t:
+    stosb
+    xor al, al
+    stosb
 
 .write_m_env:
+    mov cx, di
+    sub cx, blaster_dyn_buf     ; CX = length including NUL
 
     mov ax, LOW_STUB_SEG
     mov es, ax
@@ -485,11 +544,15 @@ inject_blaster_env:
     jz .out
     mov es, ax
 
-    ; Find double-NUL end of Master Environment
+    ; Scan Master Environment: if user already defined BLASTER= in CONFIG.SYS, keep theirs!
     xor di, di
 .f_end:
     cmp byte [es:di], 0
     je .at_end
+    cmp dword [es:di], 'BLAS'
+    jne .sk_one
+    cmp dword [es:di + 4], 'TER='
+    je .out
 .sk_one:
     inc di
     cmp byte [es:di - 1], 0
@@ -497,9 +560,11 @@ inject_blaster_env:
     jmp .f_end
 
 .at_end:
-    cmp di, 440
+    mov ax, di
+    add ax, cx
+    cmp ax, 510
     jae .out
-    mov si, blaster_env_str
+    mov si, blaster_dyn_buf
 .cp:
     lodsb
     stosb
@@ -627,12 +692,12 @@ isapnp_wake_sb16:
     dec cl
     jnz .lfsr_lp
 
-    ; 2. Reset all CSNs (Reg 0x02 = 0x04), set RD_DATA port = 0x020B (Reg 0x00 = 0x82)
+    ; 2. Reset all CSNs (Reg 0x02 = 0x04), set RD_DATA port = 0x0213 (avoids 0x200..0x20F gameport!)
     mov ax, 0x0402
     call pnp_write
     mov ax, 0x0003              ; Wake[0]
     call pnp_write
-    mov ax, 0x8200              ; Set RD_DATA = (0x82 << 2) | 3 = 0x020B
+    mov ax, 0x8400              ; Set RD_DATA = (0x84 << 2) | 3 = 0x0213
     call pnp_write
 
     ; 3. Isolate up to 8 ISA PnP cards (CSN 1..8)
@@ -653,12 +718,12 @@ isapnp_wake_sb16:
 .iso_byte:
     mov ch, 8
 .iso_bit:
-    ; ~250 us delay before reading isolation pair on 0x020B (preserve CH bit counter!)
+    ; ~250 us delay before reading isolation pair on 0x0213 (preserve CH bit counter!)
     push cx
     mov cx, 260
     call pnp_io_delay
     pop cx
-    mov dx, 0x020B
+    mov dx, 0x0213
     in al, dx
     mov ah, al
     in al, dx                   ; AH = first read, AL = second read
@@ -705,7 +770,7 @@ pnp_read_res:
     mov dx, 0x0279
     mov al, 0x05                ; Status register: bit 0 = resource byte ready
     out dx, al
-    mov dx, 0x020B
+    mov dx, 0x0213
     in al, dx
     test al, 0x01
     jnz .rd
@@ -721,7 +786,7 @@ pnp_read_res:
     mov dx, 0x0279
     mov al, 0x04                ; Resource Data register
     out dx, al
-    mov dx, 0x020B
+    mov dx, 0x0213
     in al, dx
     clc
 .out:
@@ -1101,6 +1166,8 @@ probe_legacy_sb_irq_f2:
     mov [cs:prb_old_0d], eax
     mov eax, [es:0x0F * 4]
     mov [cs:prb_old_0f], eax
+    mov eax, [es:0x71 * 4]
+    mov [cs:prb_old_71], eax
     mov eax, [es:0x72 * 4]
     mov [cs:prb_old_72], eax
 
@@ -1110,15 +1177,17 @@ probe_legacy_sb_irq_f2:
     mov [es:0x0D * 4 + 2], cs
     mov word [es:0x0F * 4 + 0], .isr_i7
     mov [es:0x0F * 4 + 2], cs
+    mov word [es:0x71 * 4 + 0], .isr_i9
+    mov [es:0x71 * 4 + 2], cs
     mov word [es:0x72 * 4 + 0], .isr_i10
     mov [es:0x72 * 4 + 2], cs
 
-    ; Unmask IRQ 2, 5, 7 on Master PIC and IRQ 10 on Slave PIC
+    ; Unmask IRQ 2 (cascade), 5, 7 on Master PIC and IRQ 9, 10 on Slave PIC
     mov al, [cs:prb_pic1]
     and al, ~0xA4
     out 0x21, al
     mov al, [cs:prb_pic2]
-    and al, ~0x04
+    and al, ~0x06
     out 0xA1, al
     sti
 
@@ -1135,6 +1204,8 @@ probe_legacy_sb_irq_f2:
     mov [es:0x0D * 4], eax
     mov eax, [cs:prb_old_0f]
     mov [es:0x0F * 4], eax
+    mov eax, [cs:prb_old_71]
+    mov [es:0x71 * 4], eax
     mov eax, [cs:prb_old_72]
     mov [es:0x72 * 4], eax
     mov al, [cs:prb_pic2]
@@ -1165,6 +1236,10 @@ probe_legacy_sb_irq_f2:
     push ax
     mov al, 7
     jmp short .isr_common
+.isr_i9:
+    push ax
+    mov al, 9
+    jmp short .isr_common
 .isr_i10:
     push ax
     mov al, 10
@@ -1178,6 +1253,9 @@ probe_legacy_sb_irq_f2:
     cmp byte [cs:probed_irq_hit], 8
     jb .eoi1
     out 0xA0, al
+    cmp byte [cs:probed_irq_hit], 9
+    jne .eoi1
+    mov byte [cs:probed_irq_hit], 2     ; Report AT IRQ 9 as classic SB IRQ 2/9
 .eoi1:
     out 0x20, al
     pop dx
@@ -1190,6 +1268,7 @@ prb_pic2        db 0
 prb_old_0a      dd 0
 prb_old_0d      dd 0
 prb_old_0f      dd 0
+prb_old_71      dd 0
 prb_old_72      dd 0
 
 pnp_csn         db 1
@@ -1220,16 +1299,8 @@ sb_dma8         db 1
 sb_dma16        db 5
 opl_ver         db 0
 
-blaster_env_str:
-    db 'BLASTER=A2'
-blaster_port_digit:
-    db '20 I'
-blaster_irq_chr:
-    db '5 D'
-blaster_dma_chr:
-    db '1'
-blaster_tail_str:
-    db ' H5 P330 T6', 0, 0, 0, 0
+str_blaster_head db 'BLASTER=A'
+blaster_dyn_buf  times 48 db 0
 
 msg_sb_prefix   db '  [JLITSB]  Sound Blaster 16 @ 0x$'
 msg_sb_irq      db ' IRQ $'

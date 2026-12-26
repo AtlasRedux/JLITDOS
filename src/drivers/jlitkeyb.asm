@@ -64,14 +64,17 @@ dev_interrupt:
     mov es, [cs:req_ptr_seg]
     mov bx, [cs:req_ptr_off]
     cmp byte [es:bx + 2], 0
-    jne .done
+    jne .unk
     call keyb_driver_init
     mov es, [cs:req_ptr_seg]
     mov bx, [cs:req_ptr_off]
     mov word [es:bx + 0x0E], resident_end
     mov [es:bx + 0x10], cs
-.done:
     mov word [es:bx + 3], 0x0100
+    jmp short .ret
+.unk:
+    mov word [es:bx + 3], 0x8103
+.ret:
     pop bx
     pop es
     pop ds
@@ -125,6 +128,7 @@ select_layout_ax:
     mov [cs:cur_codepage], ax
     mov byte [cs:pending_dead], 0
     mov byte [cs:ext_prefix], 0
+    mov byte [cs:altgr_down], 0
     sti
     clc
     ret
@@ -136,12 +140,25 @@ select_layout_ax:
 ; Resident INT 10h Hook: Re-applies CP865 Nordic Glyphs after Text Mode Reset
 ; =============================================================================
 int10_font_hook:
-    cmp ah, 0x00
-    jne .chain
     cmp word [cs:cur_codepage], 865
     jne .chain
-    cmp al, 0x03
+    cmp ah, 0x00
+    je .chk_al_txt
+    cmp ax, 0x4F02
+    jne .chain
+    push bx
+    and bx, 0x3FFF
+    cmp bx, 0x0003
+    pop bx
     ja .chain
+    jmp short .do_mode_then_patch
+.chk_al_txt:
+    push ax
+    and al, 0x7F                ; Ignore bit 7 (no-clear-VRAM flag)
+    cmp al, 0x03
+    pop ax
+    ja .chain
+.do_mode_then_patch:
     ; Call original INT 10h to set text mode, then patch ø (0x9B) & Ø (0x9D)
     pushf
     call far [cs:old_int10_off]
@@ -156,15 +173,20 @@ apply_codepage_font:
     push bx
     push cx
     push dx
+    push si
+    push di
     push bp
+    push ds
     push es
     cmp word [cs:cur_codepage], 865
     je .load_865
-    ; Restore standard CP437 8x16 ROM font (only if currently in text mode <= 3)
+    ; Restore standard CP437 8x16 ROM font (only if currently in 8x16 text mode <= 3)
     xor ax, ax
     mov es, ax
     cmp byte [es:0x0449], 0x03
     ja .done
+    cmp byte [es:0x0485], 14
+    jb .done
     mov ax, 0x1104
     xor bl, bl
     pushf
@@ -174,7 +196,10 @@ apply_codepage_font:
     call apply_cp865_glyphs_via_old10
 .done:
     pop es
+    pop ds
     pop bp
+    pop di
+    pop si
     pop dx
     pop cx
     pop bx
@@ -186,12 +211,17 @@ apply_cp865_glyphs_via_old10:
     push bx
     push cx
     push dx
+    push si
+    push di
     push bp
+    push ds
     push es
     xor ax, ax
     mov es, ax
     cmp byte [es:0x0449], 0x03  ; Only patch font in VGA text modes 0..3!
     ja .out
+    cmp byte [es:0x0485], 14    ; Protect 80x43 / 80x50 8x8 text modes!
+    jb .out
     push cs
     pop es
     ; Patch 0x9B ('ø') — 8x16 glyph
@@ -212,7 +242,10 @@ apply_cp865_glyphs_via_old10:
     call far [cs:old_int10_off]
 .out:
     pop es
+    pop ds
     pop bp
+    pop di
+    pop si
     pop dx
     pop cx
     pop bx
@@ -250,24 +283,45 @@ int09_handler:
     jmp far [cs:old_int09_off]
 .chk_altgr_up:
     cmp al, 0xB8
-    jne .chain_pop
+    jne .ext_other_key
     mov byte [cs:altgr_down], 0
+    jmp short .chain_pop
+.ext_other_key:
+    ; Extended navigation make-key (arrows/Home/End/Del) cancels & flushes any pending dead key!
+    test al, 0x80
+    jnz .chain_pop
+    call flush_pending_dead_now
 .chain_pop:
     pop ax
     jmp far [cs:old_int09_off]
 
 .normal_scan:
-    ; Ignore break codes (bit 7 == 1) and non-character scancodes
+    ; Ignore break codes (bit 7 == 1) and pure modifier make codes (Ctrl/Shift/Alt/Caps)
     test al, 0x80
     jnz .chain_pop
+    cmp al, 0x1D                ; LCtrl
+    je .chain_pop
+    cmp al, 0x2A                ; LShift
+    je .chain_pop
+    cmp al, 0x36                ; RShift
+    je .chain_pop
+    cmp al, 0x38                ; LAlt
+    je .chain_pop
+    cmp al, 0x3A                ; CapsLock
+    je .chain_pop
     cmp al, 0x02
-    jb .chain_pop
+    jb .flush_and_chain
     cmp al, 0x56
-    ja .chain_pop
+    ja .flush_and_chain
     cmp al, 0x35
     jbe .in_range
+    cmp al, 0x39                ; Spacebar!
+    je .in_range
     cmp al, 0x56                ; ISO 102nd key ('< > |' next to Left Shift)
-    jne .chain_pop
+    je .in_range
+.flush_and_chain:
+    call flush_pending_dead_now
+    jmp short .chain_pop
 
 .in_range:
     ; Read BIOS shift flags at 0040:0017
@@ -280,11 +334,31 @@ int09_handler:
     mov ds, bx
     mov bl, [ds:0x0417]         ; bit 0=RShift, 1=LShift, 2=Ctrl, 3=Alt, 6=CapsLock
 
-    ; If AltGr is NOT down, pass through any Ctrl+key or Left-Alt+key natively!
+    ; If AltGr is NOT down, handle Ctrl+Letter remapping (QWERTZ Z/Y, AZERTY A/Q/Z/W!)
     cmp byte [cs:altgr_down], 0
     jne .lookup
-    test bl, 0x0C               ; Ctrl (4) or Alt (8) held?
-    jnz .chain_all
+    test bl, 0x08               ; Left-Alt held -> flush pending dead & chain to BIOS
+    jnz .flush_chain_all
+    test bl, 0x04               ; Ctrl held (without AltGr/LAlt)?
+    jz .lookup
+    mov byte [cs:pending_dead], 0
+    mov si, [cs:cur_table_ptr]
+.ctrl_scan:
+    mov dl, [cs:si]
+    test dl, dl
+    jz .chain_all
+    cmp dl, al
+    je .ctrl_hit
+    add si, 4
+    jmp .ctrl_scan
+.ctrl_hit:
+    mov dl, [cs:si + 1]
+    cmp dl, 'a'
+    jb .chain_all
+    cmp dl, 'z'
+    ja .chain_all
+    sub dl, ('a' - 1)           ; 'a'..'z' -> 0x01..0x1A (exact Ctrl+A..Ctrl+Z control byte!)
+    jmp .inject_dl
 
 .lookup:
     ; Search active sparse override table for scancode AL
@@ -300,15 +374,16 @@ int09_handler:
 
 .not_in_table:
     ; Key is not overridden in this layout:
-    ; If a dead key is pending, check if this is a standard US letter/space to combine!
+    ; If a dead key is pending, translate US letter/space to combine, OR flush standalone accent first!
     cmp byte [cs:pending_dead], 0
     je .chain_all
-    ; Translate standard US scancode AL (with Shift/Caps) so dead keys work on a,e,i,o,u,n!
     cmp byte [cs:altgr_down], 0
-    jne .chain_all
-    call scancode_to_us_ascii   ; Out: CF=0 -> DL = ASCII
-    jc .chain_all
-    jmp .apply_dead_key
+    jne .flush_chain_all
+    call scancode_to_us_ascii   ; Out: CF=0 -> DL = ASCII ('a'..'z'/'A'..'Z'/' ')
+    jnc .apply_dead_key
+.flush_chain_all:
+    call flush_pending_dead_ds0
+    jmp .chain_all
 
 .found_in_table:
     ; Entry at CS:SI = [scancode, normal, shift, altgr]
@@ -404,6 +479,33 @@ int09_handler:
     pop ax
     jmp far [cs:old_int09_off]
 
+; Flushes any pending dead key as its standalone ASCII character into BDA ring buffer
+flush_pending_dead_now:
+    cmp byte [cs:pending_dead], 0
+    je .ret
+    push ds
+    push dx
+    xor dx, dx
+    mov ds, dx
+    call flush_pending_dead_ds0
+    pop dx
+    pop ds
+.ret:
+    ret
+
+flush_pending_dead_ds0:
+    mov dl, [cs:pending_dead]
+    test dl, dl
+    jz .r
+    mov byte [cs:pending_dead], 0
+    call dead_to_standalone
+    push ax
+    xor al, al
+    call push_bios_key
+    pop ax
+.r:
+    ret
+
 ; Pushes (AH = AL_scancode, AL = DL_ascii) into BIOS keyboard ring buffer (DS = 0)
 push_bios_key:
     push ax
@@ -454,25 +556,25 @@ is_letter_dl:
     ret
 
 ; Translates un-overridden US scancode AL (with BDA shift flags BL) -> CF=0, DL=ASCII
+; Covers Space (0x39) and ALL 26 US letters (scancodes 0x10..0x32) so dead keys flush cleanly!
 scancode_to_us_ascii:
+    push ax
     push bx
-    push si
     cmp al, 0x39                ; Space
     jne .chk_l
     mov dl, ' '
-    jmp .ok
+    jmp short .ok
 .chk_l:
-    mov si, us_alpha_tbl
-.lp:
-    mov ah, [cs:si]
-    test ah, ah
+    cmp al, 0x10
+    jb .nf
+    cmp al, 0x32
+    ja .nf
+    movzx bx, al
+    mov dl, [cs:us_alpha_map + bx - 0x10]
+    test dl, dl
     jz .nf
-    cmp ah, al
-    je .hit
-    add si, 2
-    jmp .lp
-.hit:
-    mov dl, [cs:si + 1]
+    pop bx
+    push bx
     xor ah, ah
     test bl, 0x03
     jz .nsh
@@ -486,13 +588,13 @@ scancode_to_us_ascii:
     jz .ok
     sub dl, 32
 .ok:
-    pop si
     pop bx
+    pop ax
     clc
     ret
 .nf:
-    pop si
     pop bx
+    pop ax
     stc
     ret
 
@@ -552,9 +654,11 @@ glyph_o_slash_hi:
     db 0x00, 0x02, 0x3C, 0x66, 0xCB, 0xCB, 0xD3, 0xD3
     db 0xE3, 0xE3, 0x66, 0x3C, 0x40, 0x00, 0x00, 0x00
 
-; Minimal US letter scancode table for dead-key composition on un-overridden keys
-us_alpha_tbl:
-    db 0x1E,'a', 0x12,'e', 0x17,'i', 0x18,'o', 0x16,'u', 0x31,'n', 0x15,'y', 0x2E,'c', 0
+; Direct 35-byte US QWERTY letter map for scancodes 0x10..0x32 (0 = non-letter)
+us_alpha_map:
+    db 'q','w','e','r','t','y','u','i','o','p', 0, 0, 0, 0
+    db 'a','s','d','f','g','h','j','k','l', 0, 0, 0, 0, 0
+    db 'z','x','c','v','b','n','m'
 
 ; Dead-key combination table: [dead_id, base_char, result_cp437_865]
 dead_combo_tbl:

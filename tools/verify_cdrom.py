@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 r"""
-Clean-Room ATAPI IDE CD-ROM (JLITCD.SYS) + HMA ISO-9660 (Drive D:) Verification
+ATAPI IDE CD-ROM (JLITCD.SYS) + HMA ISO-9660 (Drive D:) Verification
 (tools/verify_cdrom.py)
 
 Stage 1:
@@ -33,6 +33,7 @@ BUILD = ROOT / "build"
 _LOCAL_QEMU = ROOT / "tools" / "qemu" / "qemu-system-i386.exe"
 QEMU = _LOCAL_QEMU if _LOCAL_QEMU.exists() else Path(shutil.which("qemu-system-i386") or "qemu-system-i386")
 QSHARE = ROOT / "tools" / "qemu" / "share"
+QEMU_PREFIX = [str(QEMU)] + (["-L", str(QSHARE)] if QSHARE.exists() else [])
 D2_DIR = Path(os.environ["JLITDOS_DOOM2_DIR"]) if os.environ.get("JLITDOS_DOOM2_DIR") else Path("__none__")
 
 sys.path.insert(0, str(ROOT))
@@ -44,7 +45,7 @@ from verify_qemu import ppm_to_png
 
 def build_iso9660_disc(files: dict[str, bytes], out_path: Path, vol_id: str = "JLIT_CDROM"):
     """
-    Minimal clean-room ECMA-119 (ISO-9660) disc image builder supporting
+    Minimal ECMA-119 (ISO-9660) disc image builder supporting
     root files and 1-level subdirectories (e.g. 'DOCS/LICENSE.TXT', 'D2/DOOM2.WAD').
     """
     SECTOR = 2048
@@ -208,16 +209,15 @@ def stage1_verify_iso9660_and_636kb():
     data_iso = BUILD / "test_data_cd.iso"
     build_iso9660_disc(
         {
-            "README.TXT": b"Hello from JLITDOS Clean-Room ISO-9660 CD-ROM Drive D:!\r\n",
-            "DOCS/LICENSE.TXT": b"100% Clean-Room Redistributable ATAPI + ISO-9660 Driver Stack.\r\n",
+            "README.TXT": b"Hello from JLITDOS ISO-9660 CD-ROM Drive D:!\r\n",
+            "DOCS/LICENSE.TXT": b"Native ATAPI + ISO-9660 Driver Stack.\r\n",
             "GAMES/STARBLIT.EXE": (BUILD / "STARBLIT.EXE").read_bytes(),
         },
         data_iso,
         vol_id="JLIT_GAMECD",
     )
 
-    cmd = [
-        str(QEMU), "-L", str(QSHARE),
+    cmd = QEMU_PREFIX + [
         "-M", "pc", "-m", "16M",
         "-drive", "file=build/jlitdos.img,format=raw,if=ide,index=0",
         "-cdrom", str(data_iso),
@@ -289,13 +289,13 @@ def stage1_verify_iso9660_and_636kb():
     assert "651232" in txt, "Conventional RAM dropped below 636 KB (651,232 bytes)!"
     assert "[OK] ATAPI PIO + ISO-9660 + INT 2Fh AX=15xxh Verified 100%!" in txt
     assert "Volume in drive D is JLIT_GAMECD" in txt
-    assert "Hello from JLITDOS Clean-Room ISO-9660 CD-ROM Drive D:!" in txt
-    assert "100% Clean-Room Redistributable ATAPI + ISO-9660 Driver Stack." in txt
+    assert "Hello from JLITDOS ISO-9660 CD-ROM Drive D:!" in txt
+    assert "Native ATAPI + ISO-9660 Driver Stack." in txt
     assert "VERIFICATION SCORE: 10 / 10 SUBSYSTEMS PASSED!" in txt
 
     if data_iso.exists():
         data_iso.unlink()
-    print("  [STAGE 1 PASS] Clean-Room ATAPI + ISO-9660 D: + 636 KB Free Conventional RAM Verified!")
+    print("  [STAGE 1 PASS] ATAPI + ISO-9660 D: + 636 KB Free Conventional RAM Verified!")
 
 
 def stage2_verify_doom2_direct_from_cdrom():
@@ -362,8 +362,7 @@ def stage2_verify_doom2_direct_from_cdrom():
             p.unlink()
 
     mon_port = 44489
-    cmd = [
-        str(QEMU), "-L", str(QSHARE),
+    cmd = QEMU_PREFIX + [
         "-M", "pc", "-m", "16M",
         "-drive", f"file={clean_c},format=raw,if=ide,index=0",
         "-cdrom", str(d2_iso),
@@ -417,5 +416,5 @@ if __name__ == "__main__":
     stage1_verify_iso9660_and_636kb()
     stage2_verify_doom2_direct_from_cdrom()
     print("\n======================================================================")
-    print(" ALL CLEAN-ROOM ATAPI + ISO-9660 CD-ROM TESTS PASSED 100% (0B LOW RAM)")
+    print(" ALL ATAPI + ISO-9660 CD-ROM TESTS PASSED 100% (0B LOW RAM)")
     print("======================================================================")

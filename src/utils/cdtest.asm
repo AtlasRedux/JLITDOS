@@ -1,5 +1,5 @@
 ; =============================================================================
-; CDTEST.COM - Clean-Room ATAPI + ISO-9660 + INT 2Fh CD-ROM Verification Suite
+; CDTEST.COM - ATAPI + ISO-9660 + INT 2Fh CD-ROM Verification Suite
 ; src/utils/cdtest.asm
 ;
 ; Verifies:
@@ -19,8 +19,20 @@
 start:
     cld
     mov ax, cs
+    dec ax
+    mov es, ax
+    mov bx, cd_stack_top
+    add bx, 15
+    shr bx, 4
+    cmp [es:MCB_SIZE], bx
+    jae .mcb_ok
+    mov ax, 0x4C08
+    int 0x21
+.mcb_ok:
+    mov ax, cs
     mov ds, ax
     mov es, ax
+    mov sp, cd_stack_top
 
     mov dx, msg_hdr
     call print_s
@@ -72,16 +84,30 @@ start:
     call print_s
     mov es, [dev_list_buf + 3]
     mov si, 0x000A
+    mov di, dev_open_name
     mov cx, 8
 .p_dn:
     mov al, [es:si]
+    mov [cs:di], al
     call putc
     inc si
+    inc di
     loop .p_dn
+    ; Trim trailing spaces in dev_open_name so custom /D:<NAME> opens cleanly!
+    mov byte [cs:di], 0
+.trim_dn:
+    cmp di, dev_open_name
+    jbe .dn_ok
+    cmp byte [cs:di - 1], ' '
+    jne .dn_ok
+    dec di
+    mov byte [cs:di], 0
+    jmp .trim_dn
+.dn_ok:
     mov dx, msg_in_umb
     call print_s
 
-    ; Also verify character device OPEN("JLITCD01") works
+    ; Also verify character device OPEN on active CD-ROM device name works
     push cs
     pop es
     mov dx, dev_open_name
@@ -228,7 +254,7 @@ crlf:
     call putc
     ret
 
-msg_hdr         db 13, 10, '=== JLITDOS Clean-Room ATAPI + ISO-9660 CD-ROM Diagnostic ===', 13, 10, '$'
+msg_hdr         db 13, 10, '=== JLITDOS ATAPI + ISO-9660 CD-ROM Diagnostic ===', 13, 10, '$'
 msg_drv         db '  CD-ROM Drive    : $'
 msg_dev         db '  UMB Device      : $'
 msg_in_umb      db ' (Loaded High in UMB -> 0B Conventional RAM!)', 13, 10, '$'
@@ -244,7 +270,7 @@ msg_err_iso     db '  [ERR] INT 21h FINDFIRST failed on D:\*.*!', 13, 10, '$'
 msg_err_ro      db '  [ERR] Read-only guard failed on D:\!', 13, 10, '$'
 msg_err_api     db '  [ERR] INT 2Fh AH=15h CD-ROM API check failed!', 13, 10, '$'
 
-dev_open_name   db 'JLITCD01', 0
+dev_open_name   db 'JLITCD01', 0, 0
 find_spec       db 'D:\*.*', 0
 ro_spec         db 'D:\ROTEST.TMP', 0
 
@@ -253,7 +279,9 @@ dev_list_buf    times 10 db 0
 req_pkt         times 32 db 0
 my_dta          times 64 db 0
 
-align 16
-bss_base:
-sec_buf1        equ bss_base
-sec_buf2        equ (bss_base + 2048)
+section .bss
+alignb 16
+sec_buf1        resb 2048
+sec_buf2        resb 2048
+cd_stack        resb 512
+cd_stack_top:

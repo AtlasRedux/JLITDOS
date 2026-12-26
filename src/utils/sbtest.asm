@@ -185,7 +185,9 @@ start:
     out 0x21, al
 
 .program_dma:
-    ; Program 8237A ISA DMA Channel (0, 1, or 3) for 2,048-byte Single-Mode Read!
+    ; Program 8237A ISA DMA Channel (0, 1, or 3) atomically with interrupts disabled!
+    pushf
+    cli
     movzx bx, byte [sb_dma]
     and bx, 3
     mov al, bl
@@ -218,6 +220,7 @@ start:
     ; Unmask DMA channel
     mov al, bl
     out 0x0A, al
+    popf
 
     ; Program Sound Blaster DSP: Speaker On (D1h), Time Constant 210 (~22,050 Hz),
     ; 8-bit Single-Cycle DMA Output (14h, length-1 = 0x07FF)
@@ -234,19 +237,32 @@ start:
     mov al, 0x07                ; Len-1 high
     call dsp_write
 
-    ; Wait up to ~8 BIOS ticks (~440 ms) for DMA completion IRQ!
+    ; Wait up to ~8 BIOS ticks (~440 ms) for DMA completion IRQ (wrap-safe delta)
     push es
     xor ax, ax
     mov es, ax
     mov ebx, [es:0x046C]
-    add ebx, 8
 .wait_irq:
     cmp byte [irq_fired], 1
     je .done_wait
-    cmp [es:0x046C], ebx
+    mov eax, [es:0x046C]
+    sub eax, ebx
+    cmp eax, 8
     jb .wait_irq
 .done_wait:
     pop es
+
+    ; If IRQ timed out, halt DSP & mask DMA BEFORE unhooking ISR!
+    cmp byte [irq_fired], 1
+    je .cleanup_pic
+    mov al, [sb_dma]
+    and al, 3
+    or al, 0x04
+    out 0x0A, al
+    mov al, 0xD0                ; Halt 8-bit DMA
+    call dsp_write
+
+.cleanup_pic:
 
     ; Restore PIC mask & original interrupt vector
     cmp byte [sb_irq], 8
@@ -349,15 +365,19 @@ opl_out:
 wait_ticks:
     push eax
     push ebx
+    push edx
     push es
     xor ax, ax
     mov es, ax
-    movzx ebx, cx
-    add ebx, [es:0x046C]
+    movzx edx, cx
+    mov ebx, [es:0x046C]
 .lp:
-    cmp [es:0x046C], ebx
+    mov eax, [es:0x046C]
+    sub eax, ebx
+    cmp eax, edx
     jb .lp
     pop es
+    pop edx
     pop ebx
     pop eax
     ret

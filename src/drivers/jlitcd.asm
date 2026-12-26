@@ -1,9 +1,9 @@
 ; =============================================================================
-; JLITCD.SYS - Clean-Room Zero-Low-RAM ATAPI IDE CD-ROM Device Driver
+; JLITCD.SYS - Zero-Low-RAM ATAPI IDE CD-ROM Device Driver
 ; src/drivers/jlitcd.asm
 ;
-; Written 100% from scratch against the public SFF-8020i / ATA-ATAPI Packet
-; Interface specification. Loaded into Upper Memory via:
+; Implements the SFF-8020i / ATA-ATAPI Packet Interface specification.
+; Loaded into Upper Memory via:
 ;   DEVICEHIGH=C:\DOS\JLITCD.SYS /D:JLITCD01
 ; -> Consumes 0 Bytes of Conventional RAM!
 ;
@@ -44,6 +44,8 @@ req_seg         dw 0
 atapi_base      dw 0x0170
 atapi_ctrl      dw 0x0376
 atapi_sel       db 0xA0
+ioctl_seen_seq  db 1
+audio_playing   db 0
                 db 0
 cached_lba      dd 0xFFFFFFFF
 cd_vol_sectors  dd 333000
@@ -91,9 +93,16 @@ dev_interrupt:
     je near .cmd_stop_audio
     cmp al, 0x88                ; 88h = RESUME AUDIO
     je near .cmd_resume_audio
+    mov word [es:bx + 0x03], 0x8103     ; ERROR | DONE | Unknown Command
+    jmp .out
 
 .cmd_done_ok:
-    mov word [es:bx + 0x03], 0x0100     ; DONE
+    mov ax, 0x0100                      ; DONE (+ 0x0200 BUSY while CD Audio playing!)
+    cmp byte [cs:audio_playing], 1
+    jne .st_done
+    or ax, 0x0200
+.st_done:
+    mov [es:bx + 0x03], ax
     jmp .out
 
 .cmd_init:
@@ -122,15 +131,46 @@ dev_interrupt:
     mov word [ds:si + 2], 2352
     jmp .cmd_done_ok
 .ic_08:
-    cmp al, 0x08                        ; Return Volume Size
+    cmp al, 0x08                        ; Return Volume Size (query real TOC Lead-Out MSF!)
     jne .ic_09
+    mov al, 0xAA
+    call jlitcd_read_toc_local
+    jc .ic_08_cached
+    movzx eax, byte [cs:toc_buf + 9]    ; M
+    imul eax, 60
+    movzx edx, byte [cs:toc_buf + 10]   ; S
+    add eax, edx
+    imul eax, 75
+    movzx edx, byte [cs:toc_buf + 11]   ; F
+    add eax, edx
+    cmp eax, 150
+    jb .ic_08_cached
+    sub eax, 150
+    mov [cs:cd_vol_sectors], eax
+.ic_08_cached:
     mov eax, [cs:cd_vol_sectors]
     mov [ds:si + 1], eax
     jmp .cmd_done_ok
 .ic_09:
-    cmp al, 0x09                        ; Media Changed query -> 1 = Not changed
+    cmp al, 0x09                        ; Media Changed query: 1=Unchanged, 0xFF=Changed, 0=Not Ready
     jne .ic_0a
-    mov byte [ds:si + 1], 1
+    call jlitcd_check_media_local
+    jnc .ic_09_ready
+    mov byte [ds:si + 1], 0xFF
+    jmp .cmd_done_ok
+.ic_09_ready:
+    push es
+    mov ax, LOW_STUB_SEG
+    mov es, ax
+    mov al, [es:LS_CD_MEDIA_SEQ]
+    pop es
+    cmp al, [cs:ioctl_seen_seq]
+    je .ic_09_same
+    mov [cs:ioctl_seen_seq], al
+    mov byte [ds:si + 1], 0xFF          ; -1 = Disc changed since last IOCTL 09h!
+    jmp .cmd_done_ok
+.ic_09_same:
+    mov byte [ds:si + 1], 1             ; 1 = Not changed
     jmp .cmd_done_ok
 .ic_0a:
     cmp al, 0x0A                        ; Audio Disk Info (via real ATAPI READ TOC 0x43!)
@@ -152,7 +192,7 @@ dev_interrupt:
     jmp .cmd_done_ok
 .ic_0b:
     cmp al, 0x0B                        ; Audio Track Info (track# in [ds:si + 1])
-    jne .cmd_done_ok
+    jne .ic_0c
     mov al, [ds:si + 1]
     call jlitcd_read_toc_local
     jc .ic_fail
@@ -167,6 +207,45 @@ dev_interrupt:
     rol al, 4
     mov [ds:si + 6], al
     jmp .cmd_done_ok
+.ic_0c:
+    cmp al, 0x0C                        ; Audio Q-Channel Info (ATAPI READ SUB-CHANNEL 0x42!)
+    jne .ic_0f
+    call jlitcd_read_subq_local
+    jc .ic_fail
+    mov al, [cs:toc_buf + 5]
+    rol al, 4
+    mov [ds:si + 1], al                 ; Control & ADR
+    mov al, [cs:toc_buf + 6]
+    mov [ds:si + 2], al                 ; Track number
+    mov al, [cs:toc_buf + 7]
+    mov [ds:si + 3], al                 ; Index
+    mov al, [cs:toc_buf + 13]           ; Track-relative M, S, F
+    mov [ds:si + 4], al
+    mov al, [cs:toc_buf + 14]
+    mov [ds:si + 5], al
+    mov al, [cs:toc_buf + 15]
+    mov [ds:si + 6], al
+    mov byte [ds:si + 7], 0
+    mov al, [cs:toc_buf + 9]            ; Disc-absolute M, S, F
+    mov [ds:si + 8], al
+    mov al, [cs:toc_buf + 10]
+    mov [ds:si + 9], al
+    mov al, [cs:toc_buf + 11]
+    mov [ds:si + 10], al
+    jmp .cmd_done_ok
+.ic_0f:
+    cmp al, 0x0F                        ; Audio Status Info
+    jne .cmd_done_ok
+    call jlitcd_read_subq_local
+    xor ax, ax
+    cmp byte [cs:audio_playing], 2
+    jne .ic_0f_st
+    mov ax, 1                           ; Bit 0 = Paused
+.ic_0f_st:
+    mov [ds:si + 1], ax
+    mov dword [ds:si + 3], 0
+    mov dword [ds:si + 7], 0
+    jmp .cmd_done_ok
 .ic_fail:
     mov word [es:bx + 0x03], 0x8102     ; ERROR | DONE | Drive Not Ready
     jmp .out
@@ -176,32 +255,27 @@ dev_interrupt:
     mov eax, [es:bx + 0x0E]
     cmp byte [es:bx + 0x0D], 1
     jne .pa_lba
-    ; Convert MSF (F,S,M,0) -> LBA
-    mov edx, eax
-    shr edx, 16
-    and edx, 0xFF
-    imul edx, 60
-    movzx esi, ah
-    add edx, esi
-    imul edx, 75
-    movzx esi, al
-    add edx, esi
-    sub edx, 150
-    mov eax, edx
+    ; Convert MSF (F,S,M,0) -> LBA (clamp < 00:02:00 pregap to 0 so it never underflows!)
+    call msf_eax_to_lba
 .pa_lba:
     mov edx, eax
     add edx, [es:bx + 0x12]             ; EDX = end LBA
     call jlitcd_play_audio_lba          ; EAX = start LBA, EDX = end LBA
+    mov byte [cs:audio_playing], 1
     jmp .cmd_done_ok
 
 .cmd_stop_audio:
     xor al, al                          ; 0 = Pause/Stop
     call jlitcd_pause_resume
+    cmp byte [cs:audio_playing], 1
+    jne .cmd_done_ok
+    mov byte [cs:audio_playing], 2
     jmp .cmd_done_ok
 
 .cmd_resume_audio:
     mov al, 1                           ; 1 = Resume
     call jlitcd_pause_resume
+    mov byte [cs:audio_playing], 1
     jmp .cmd_done_ok
 
 .cmd_read_long:
@@ -212,22 +286,11 @@ dev_interrupt:
     ;   +14h: dword starting sector
     mov cx, [es:bx + 0x12]
     test cx, cx
-    jz .cmd_done_ok
+    jz near .cmd_done_ok
     mov eax, [es:bx + 0x14]
     cmp byte [es:bx + 0x0D], 1
     jne .rl_have_lba
-    ; Convert RedBook MSF (byte0=F, byte1=S, byte2=M) -> LBA = (M*60 + S)*75 + F - 150
-    mov edx, eax
-    shr edx, 16
-    and edx, 0xFF               ; M
-    imul edx, 60
-    movzx esi, ah               ; S
-    add edx, esi
-    imul edx, 75
-    movzx esi, al               ; F
-    add edx, esi
-    sub edx, 150
-    mov eax, edx
+    call msf_eax_to_lba
 
 .rl_have_lba:
     mov di, [es:bx + 0x0E]      ; Destination offset
@@ -449,21 +512,46 @@ jlitcd_read_cached_local:
     clc
     ret
 
-; If ATAPI CD-ROM is Primary Slave (0x1F0 / 0xB0), re-select Primary Master (0xA0)
-; so BIOS INT 13h fixed-disk calls on Primary Master 0x80 never see Slave selected!
+; If ATAPI CD-ROM is Slave (0xB0), re-select Master (0xA0) on that IDE channel
+; so BIOS INT 13h fixed-disk calls never see Slave left selected!
 atapi_restore_pri_master:
-    cmp word [cs:atapi_base], 0x01F0
-    jne .ret
     cmp byte [cs:atapi_sel], 0xB0
     jne .ret
     push ax
     push dx
-    mov dx, 0x01F6
+    mov dx, [cs:atapi_base]
+    add dx, 6
     mov al, 0xA0
     out dx, al
     pop dx
     pop ax
 .ret:
+    ret
+
+; Safely converts RedBook MSF in EAX (AL=F, AH=S, bits 23..16=M) -> EAX = LBA (clamped >= 0)
+msf_eax_to_lba:
+    push edx
+    push esi
+    mov edx, eax
+    shr edx, 16
+    and edx, 0xFF
+    imul edx, 60
+    movzx esi, ah
+    add edx, esi
+    imul edx, 75
+    movzx esi, al
+    add edx, esi
+    cmp edx, 150
+    jae .sub_ok
+    xor eax, eax
+    pop esi
+    pop edx
+    ret
+.sub_ok:
+    sub edx, 150
+    mov eax, edx
+    pop esi
+    pop edx
     ret
 
 req_target_lba  dd 0
@@ -529,7 +617,7 @@ atapi_try_read_one:
     call atapi_wait_drq_or_err
     jc .fail
 
-    ; 5. Read 1024 words (2048 bytes) from Data port into CS:cd_sector_cache!
+    ; 5. Read transfer words from Data port into CS:cd_sector_cache & verify ERR/DF == 0!
     mov dx, [atapi_base]
     mov di, cd_sector_cache
     mov cx, 1024
@@ -537,6 +625,12 @@ atapi_try_read_one:
 
     call atapi_delay_400ns
     call atapi_wait_not_busy
+    jc .fail
+    mov dx, [atapi_base]
+    add dx, 7
+    in al, dx
+    test al, 0x21
+    jnz .fail
     clc
     ret
 
@@ -703,6 +797,12 @@ jlitcd_read_toc_local:
     jmp .rt_in
 .rt_in_done:
     call atapi_wait_not_busy
+    jc .rt_retry
+    mov dx, [atapi_base]
+    add dx, 7
+    in al, dx
+    test al, 0x21
+    jnz .rt_retry
     call atapi_restore_pri_master
     pop es
     pop ds
@@ -712,7 +812,108 @@ jlitcd_read_toc_local:
 .rt_retry:
     call atapi_request_sense
     dec bp
-    jnz .rt_att
+    jnz near .rt_att
+    call atapi_restore_pri_master
+    pop es
+    pop ds
+    popad
+    stc
+    ret
+
+; Reads 16-byte ATAPI Sub-Channel Q Position (0x42, MSF=1, SubQ=1, Format=01h) into CS:toc_buf
+; and updates CS:audio_playing from ATAPI Audio Status byte [toc_buf + 1]!
+jlitcd_read_subq_local:
+    pushad
+    push ds
+    push es
+    push cs
+    pop ds
+    push cs
+    pop es
+    xor ax, ax
+    mov di, atapi_cdb
+    mov cx, 6
+    cld
+    rep stosw
+    mov word [atapi_cdb + 0], 0x0242    ; 0x42 READ SUB-CHANNEL, MSF=1 (0x02)
+    mov word [atapi_cdb + 2], 0x0140    ; SubQ=1 (0x40), Format=0x01 (Current Position)
+    mov byte [atapi_cdb + 8], 16        ; Allocation length = 16 bytes
+    call atapi_wait_not_busy
+    jc .sq_err
+    mov dx, [atapi_base]
+    add dx, 6
+    mov al, [atapi_sel]
+    out dx, al
+    call atapi_delay_400ns
+    call atapi_wait_not_busy
+    jc .sq_err
+    mov dx, [atapi_base]
+    inc dx
+    xor al, al
+    out dx, al
+    add dx, 3
+    mov al, 16
+    out dx, al
+    inc dx
+    xor al, al
+    out dx, al
+    add dx, 2
+    mov al, 0xA0
+    out dx, al
+    call atapi_delay_400ns
+    call atapi_wait_drq_or_err
+    jc .sq_err
+    mov dx, [atapi_base]
+    mov si, atapi_cdb
+    mov cx, 6
+    rep outsw
+    call atapi_delay_400ns
+    call atapi_wait_drq_or_err
+    jc .sq_err
+    mov dx, [atapi_base]
+    add dx, 4
+    in al, dx
+    mov cl, al
+    inc dx
+    in al, dx
+    mov ch, al
+    inc cx
+    shr cx, 1
+    mov dx, [atapi_base]
+    mov di, toc_buf
+    mov bx, 8
+.sq_in:
+    test cx, cx
+    jz .sq_done
+    in ax, dx
+    test bx, bx
+    jz .sq_nx
+    stosw
+    dec bx
+.sq_nx:
+    dec cx
+    jmp .sq_in
+.sq_done:
+    call atapi_wait_not_busy
+    jc .sq_err
+    mov al, [toc_buf + 1]               ; 0x11 = playing, 0x12 = paused, else idle
+    mov byte [audio_playing], 0
+    cmp al, 0x11
+    jne .sq_chk_p
+    mov byte [audio_playing], 1
+    jmp short .sq_ok
+.sq_chk_p:
+    cmp al, 0x12
+    jne .sq_ok
+    mov byte [audio_playing], 2
+.sq_ok:
+    call atapi_restore_pri_master
+    pop es
+    pop ds
+    popad
+    clc
+    ret
+.sq_err:
     call atapi_restore_pri_master
     pop es
     pop ds
@@ -843,40 +1044,61 @@ atapi_delay_400ns:
     pop ax
     ret
 
+; Wall-clock ~4 second timeout (73 BIOS ticks at [0000:046C]) when IF=1,
+; with a 256K I/O-read fallback counter so disabled-interrupt callers never hang!
 atapi_wait_not_busy:
-    push ax
-    push cx
+    push eax
+    push ebx
+    push ecx
     push dx
+    push es
+    xor ax, ax
+    mov es, ax
+    mov ebx, [es:0x046C]
+    mov ecx, 0x00040000
     mov dx, [cs:atapi_base]
     add dx, 7
-    mov cx, 0xFFFF
 .lp:
     in al, dx
     cmp al, 0xFF
     je .err
     test al, 0x80               ; BSY
     jz .ok
-    loop .lp
+    mov eax, [es:0x046C]
+    sub eax, ebx
+    cmp eax, 73
+    jae .err
+    dec ecx
+    jnz .lp
 .err:
+    pop es
     pop dx
-    pop cx
-    pop ax
+    pop ecx
+    pop ebx
+    pop eax
     stc
     ret
 .ok:
+    pop es
     pop dx
-    pop cx
-    pop ax
+    pop ecx
+    pop ebx
+    pop eax
     clc
     ret
 
 atapi_wait_drq_or_err:
-    push ax
-    push cx
+    push eax
+    push ebx
+    push ecx
     push dx
+    push es
+    xor ax, ax
+    mov es, ax
+    mov ebx, [es:0x046C]
+    mov ecx, 0x00040000
     mov dx, [cs:atapi_base]
     add dx, 7
-    mov cx, 0xFFFF
 .lp:
     in al, dx
     cmp al, 0xFF
@@ -888,17 +1110,26 @@ atapi_wait_drq_or_err:
     test al, 0x08               ; DRQ (bit 3) ready!
     jnz .ok
 .nxt:
-    loop .lp
+    mov eax, [es:0x046C]
+    sub eax, ebx
+    cmp eax, 73
+    jae .err
+    dec ecx
+    jnz .lp
 .err:
+    pop es
     pop dx
-    pop cx
-    pop ax
+    pop ecx
+    pop ebx
+    pop eax
     stc
     ret
 .ok:
+    pop es
     pop dx
-    pop cx
-    pop ax
+    pop ecx
+    pop ebx
+    pop eax
     clc
     ret
 
@@ -984,13 +1215,12 @@ init_cd_driver:
     pop cx
     jnc .found_atapi
 
-    ; If we just probed Primary Slave (0x1F0 / 0xB0), re-select Primary Master (0xA0)!
-    cmp word [si + 0], 0x01F0
-    jne .nx_slot
+    ; If we just probed a Slave slot (0xB0), re-select Master (0xA0) on that channel!
     cmp byte [si + 4], 0xB0
     jne .nx_slot
     push dx
-    mov dx, 0x01F6
+    mov dx, [si + 0]
+    add dx, 6
     mov al, 0xA0
     out dx, al
     pop dx
@@ -999,7 +1229,8 @@ init_cd_driver:
     add si, 8
     loop .probe_lp
 
-    ; No ATAPI drive found -> Return Break Offset = 0 so kernel frees 100% of our UMB!
+    ; No ATAPI drive found -> Clear header attr & return Break Offset = 0 (0 B resident!)
+    mov word [cs:dev_header + 4], 0
     mov dx, msg_no_cd
     mov ah, 0x09
     int 0x21

@@ -54,8 +54,10 @@ m_mickey_x      dw 0
 m_mickey_y      dw 0
 m_buttons       dw 0
 m_hide_cnt      dw -1           ; -1 = hidden, 0 = visible (standard MS Mouse convention!)
-m_sens_x        dw 8
-m_sens_y        dw 16
+m_ratio_x       dw 8
+m_ratio_y       dw 16
+m_sens_x        dw 50
+m_sens_y        dw 50
 m_cb_mask       dw 0
 m_cb_off        dw 0
 m_cb_seg        dw 0
@@ -103,14 +105,17 @@ dev_interrupt:
     mov es, [cs:req_ptr_seg]
     mov bx, [cs:req_ptr_off]
     cmp byte [es:bx + 2], 0
-    jne .done
+    jne .unk
     call mouse_driver_init
     mov es, [cs:req_ptr_seg]
     mov bx, [cs:req_ptr_off]
     mov word [es:bx + 0x0E], resident_end
     mov [es:bx + 0x10], cs
-.done:
     mov word [es:bx + 3], 0x0100
+    jmp short .ret
+.unk:
+    mov word [es:bx + 3], 0x8103
+.ret:
     pop bx
     pop es
     pop ds
@@ -120,19 +125,18 @@ dev_interrupt:
 ; Hardware IRQ12 (INT 74h) PS/2 Auxiliary Mouse Interrupt Handler
 ; =============================================================================
 irq12_handler:
-    push ax
-    push bx
-    push cx
-    push dx
-    push si
-    push di
+    pushad
     push ds
     push es
+    push fs
+    push gs
+    cld
 
-    ; Verify 8042 status bit 0 (Output Buffer Full) & bit 5 (Aux Mouse byte)
+    ; Verify 8042 status bit 0 (Output Buffer Full = 0x01) & bit 5 (Aux Mouse = 0x20)!
     in al, 0x64
-    test al, 0x01
-    jz .eoi
+    and al, 0x21
+    cmp al, 0x21
+    jne .eoi_only
     in al, 0x60
 
     mov bl, [cs:pkt_idx]
@@ -165,54 +169,59 @@ irq12_handler:
     movzx bx, byte [cs:pkt_b0]
     and bx, 0x0007              ; Bits 0..2 = Left, Right, Middle buttons
 
+    ; Send EOI to Slave & Master PIC BEFORE mouse_process_delta (so user callback never blocks PIC!)
+    mov al, 0x20
+    out 0xA0, al
+    out 0x20, al
     call mouse_process_delta
-    jmp .eoi
+    jmp short .out_isr
 
 .byte0:
-    ; Bit 3 of PS/2 byte 0 is always 1 (sync bit!)
+    ; Bit 3 of PS/2 byte 0 is always 1 (sync bit) and bits 6..7 (overflow) must be 0!
     test al, 0x08
-    jz .eoi
+    jz .eoi_only
+    test al, 0xC0
+    jnz .eoi_only
     mov [cs:pkt_b0], al
     mov byte [cs:pkt_idx], 1
-    jmp .eoi
+    jmp short .eoi_only
 
 .byte1:
     mov [cs:pkt_b1], al
     mov byte [cs:pkt_idx], 2
 
-.eoi:
-    ; Send EOI to Slave PIC (0xA0) and Master PIC (0x20)
+.eoi_only:
     mov al, 0x20
     out 0xA0, al
     out 0x20, al
-
+.out_isr:
+    pop gs
+    pop fs
     pop es
     pop ds
-    pop di
-    pop si
-    pop dx
-    pop cx
-    pop bx
-    pop ax
+    popad
     iret
 
 ; =============================================================================
 ; Hardware IRQ4 (INT 0Ch) Microsoft / Logitech 3-Button Serial Mouse ISR (COM1)
 ; =============================================================================
 irq4_serial_handler:
-    push ax
-    push bx
-    push cx
-    push dx
-    push si
-    push di
+    pushad
     push ds
     push es
+    push fs
+    push gs
+    cld
 
+    ; Send Master PIC EOI upfront and drain all ready bytes from 16550 UART FIFO!
+    mov al, 0x20
+    out 0x20, al
+
+.ser_fifo_lp:
     mov dx, 0x3FD
     in al, dx
     test al, 0x01
-    jz .ser_eoi
+    jz .ser_out
 
     mov dx, 0x3F8
     in al, dx
@@ -223,7 +232,7 @@ irq4_serial_handler:
     jz .not_sync
     mov [cs:pkt_b0], al
     mov byte [cs:pkt_idx], 1
-    jmp .ser_eoi
+    jmp short .ser_fifo_lp
 
 .not_sync:
     mov bl, [cs:pkt_idx]
@@ -233,12 +242,12 @@ irq4_serial_handler:
     je .ser_b2
     cmp bl, 3
     je .ser_b3
-    jmp .ser_eoi
+    jmp short .ser_fifo_lp
 
 .ser_b1:
     mov [cs:pkt_b1], al
     mov byte [cs:pkt_idx], 2
-    jmp .ser_eoi
+    jmp short .ser_fifo_lp
 
 .ser_b2:
     ; Complete 3-byte Microsoft Serial packet! Advance pkt_idx=3 in case an M3
@@ -280,7 +289,7 @@ irq4_serial_handler:
     or bl, [cs:ser_mid_btn]
 
     call mouse_process_delta
-    jmp .ser_eoi
+    jmp .ser_fifo_lp
 
 .ser_b3:
     ; Optional 4th byte (Logitech / MS 3-button protocol): bit 5 (0x20) = Middle button
@@ -296,19 +305,14 @@ irq4_serial_handler:
     xor cx, cx
     xor dx, dx
     call mouse_process_delta
+    jmp .ser_fifo_lp
 
-.ser_eoi:
-    mov al, 0x20
-    out 0x20, al
-
+.ser_out:
+    pop gs
+    pop fs
     pop es
     pop ds
-    pop di
-    pop si
-    pop dx
-    pop cx
-    pop bx
-    pop ax
+    popad
     iret
 
 ; -----------------------------------------------------------------------------
@@ -457,9 +461,17 @@ mouse_process_delta:
 ; =============================================================================
 get_bios_vmode:
     push es
+    mov ax, LOW_STUB_SEG
+    mov es, ax
+    cmp byte [es:LS_VBE_ACTIVE], 0
+    jne .svga_on                ; Never draw Mode 13h/Text cursor onto an active SVGA VBE screen!
     xor ax, ax
     mov es, ax
     mov al, [es:0x0449]         ; Current BIOS Video Mode
+    pop es
+    ret
+.svga_on:
+    mov al, 0xFF
     pop es
     ret
 
@@ -662,25 +674,29 @@ int33_handler:
     cmp ax, 0x000C
     je .set_cb
     cmp ax, 0x000F
-    je .set_ratio
+    je near .set_ratio
+    cmp ax, 0x0014
+    je near .swap_cb
     cmp ax, 0x0015
-    je .state_size
+    je near .state_size
     cmp ax, 0x0016
-    je .state_save
+    je near .state_save
     cmp ax, 0x0017
-    je .state_rest
+    je near .state_rest
     cmp ax, 0x001A
-    je .set_sens
+    je near .set_sens
     cmp ax, 0x001B
-    je .get_sens
+    je near .get_sens
     cmp ax, 0x0024
-    je .get_info
+    je near .get_info
     cmp ax, 0x00FE
-    je .inject_pkt
+    je near .inject_pkt
 .noop_ok:
     iret
 
 .reset:
+    pushf
+    cli
     call cursor_erase
     mov word [cs:m_min_x], 0
     mov word [cs:m_max_x], 639
@@ -692,13 +708,35 @@ int33_handler:
     mov word [cs:m_mickey_y], 0
     mov word [cs:m_buttons], 0
     mov word [cs:m_hide_cnt], -1
+    mov word [cs:m_ratio_x], 8
+    mov word [cs:m_ratio_y], 16
+    mov word [cs:m_sens_x], 50
+    mov word [cs:m_sens_y], 50
     mov word [cs:m_cb_mask], 0
+    mov word [cs:m_cb_off], 0
     mov word [cs:m_cb_seg], 0
+    ; Zero per-button press/release counts & coordinates
+    push cx
+    push di
+    push es
+    push cs
+    pop es
+    mov di, m_press_cnt
+    mov cx, 18
+    xor ax, ax
+    cld
+    rep stosw
+    pop es
+    pop di
+    pop cx
+    popf
     mov ax, 0xFFFF              ; Mouse installed & ready!
     mov bx, 0x0003              ; 3-button mouse
     iret
 
 .show:
+    pushf
+    cli
     cmp word [cs:m_hide_cnt], 0
     je .show_done
     inc word [cs:m_hide_cnt]
@@ -706,38 +744,70 @@ int33_handler:
     jne .show_done
     call cursor_draw
 .show_done:
+    popf
     iret
 
 .hide:
+    pushf
+    cli
     cmp word [cs:m_hide_cnt], 0
     jne .dec_hide
     call cursor_erase
 .dec_hide:
     dec word [cs:m_hide_cnt]
+    popf
     iret
 
 .get_pos:
+    pushf
+    cli
     mov bx, [cs:m_buttons]
     mov cx, [cs:m_x]
     mov dx, [cs:m_y]
+    popf
     iret
 
 .set_pos:
+    pushf
+    cli
     push ax
+    push cx
+    push dx
     cmp word [cs:m_hide_cnt], 0
-    jne .sp_set
+    jne .sp_clamp
     call cursor_erase
-.sp_set:
+.sp_clamp:
+    cmp cx, [cs:m_min_x]
+    jge .sp_x1
+    mov cx, [cs:m_min_x]
+.sp_x1:
+    cmp cx, [cs:m_max_x]
+    jle .sp_x2
+    mov cx, [cs:m_max_x]
+.sp_x2:
+    cmp dx, [cs:m_min_y]
+    jge .sp_y1
+    mov dx, [cs:m_min_y]
+.sp_y1:
+    cmp dx, [cs:m_max_y]
+    jle .sp_y2
+    mov dx, [cs:m_max_y]
+.sp_y2:
     mov [cs:m_x], cx
     mov [cs:m_y], dx
     cmp word [cs:m_hide_cnt], 0
     jne .sp_out
     call cursor_draw
 .sp_out:
+    pop dx
+    pop cx
     pop ax
+    popf
     iret
 
 .get_press:
+    pushf
+    cli
     push si
     and bx, 3
     cmp bx, 2
@@ -752,9 +822,12 @@ int33_handler:
     mov cx, [cs:m_press_x + si]
     mov dx, [cs:m_press_y + si]
     pop si
+    popf
     iret
 
 .get_rel:
+    pushf
+    cli
     push si
     and bx, 3
     cmp bx, 2
@@ -769,44 +842,93 @@ int33_handler:
     mov cx, [cs:m_rel_x + si]
     mov dx, [cs:m_rel_y + si]
     pop si
+    popf
     iret
 
 .set_rx:
+    pushf
+    cli
+    push cx
+    push dx
     cmp cx, dx
     jle .rx_ok
     xchg cx, dx
 .rx_ok:
     mov [cs:m_min_x], cx
     mov [cs:m_max_x], dx
+    cmp [cs:m_x], cx
+    jge .rx_c2
+    mov [cs:m_x], cx
+.rx_c2:
+    cmp [cs:m_x], dx
+    jle .rx_out
+    mov [cs:m_x], dx
+.rx_out:
+    pop dx
+    pop cx
+    popf
     iret
 
 .set_ry:
+    pushf
+    cli
+    push cx
+    push dx
     cmp cx, dx
     jle .ry_ok
     xchg cx, dx
 .ry_ok:
     mov [cs:m_min_y], cx
     mov [cs:m_max_y], dx
+    cmp [cs:m_y], cx
+    jge .ry_c2
+    mov [cs:m_y], cx
+.ry_c2:
+    cmp [cs:m_y], dx
+    jle .ry_out
+    mov [cs:m_y], dx
+.ry_out:
+    pop dx
+    pop cx
+    popf
     iret
 
 .get_mickeys:
+    pushf
+    cli
     xor cx, cx
     xor dx, dx
     xchg cx, [cs:m_mickey_x]
     xchg dx, [cs:m_mickey_y]
+    popf
     iret
 
 .set_cb:
+    pushf
     cli
     mov [cs:m_cb_mask], cx
     mov [cs:m_cb_off], dx
     mov [cs:m_cb_seg], es
-    sti
+    popf
+    iret
+
+.swap_cb:
+    ; AX=0014h: Exchange event mask (CX) and callback (ES:DX) with previous values
+    pushf
+    cli
+    xchg cx, [cs:m_cb_mask]
+    xchg dx, [cs:m_cb_off]
+    push ax
+    mov ax, es
+    xchg ax, [cs:m_cb_seg]
+    mov es, ax
+    pop ax
+    popf
     iret
 
 .set_ratio:
-    mov [cs:m_sens_x], cx
-    mov [cs:m_sens_y], dx
+    mov [cs:m_ratio_x], cx
+    mov [cs:m_ratio_y], dx
     iret
 
 .state_size:
@@ -861,7 +983,7 @@ int33_handler:
 .get_sens:
     mov bx, [cs:m_sens_x]
     mov cx, [cs:m_sens_y]
-    mov dx, 64
+    mov dx, 50
     iret
 
 .get_info:
@@ -911,9 +1033,21 @@ mouse_driver_init:
     test al, 0x04
     jz near .init_soft_only
 
-    ; 3. Initialize 8042 PS/2 Auxiliary Mouse Port & Enable IRQ12!
+    ; 3. Hook Hardware IRQ12 (INT 74h) BEFORE enabling PS/2 mouse reporting & PIC IRQ12!
     mov byte [mouse_hw_mode], 1
+    mov ax, 0x3574
+    int 0x21
+    mov [old_int74_off], bx
+    mov [old_int74_seg], es
+
+    mov dx, irq12_handler
+    mov ax, 0x2574
+    int 0x21
+
     cli
+    call kbc_wait_in
+    mov al, 0xAD                ; Temporarily disable keyboard while programming 8042
+    out 0x64, al
     call kbc_wait_in
     mov al, 0xA8                ; Enable Auxiliary PS/2 Device
     out 0x64, al
@@ -925,7 +1059,7 @@ mouse_driver_init:
     call kbc_wait_out
     in al, 0x60
     or al, 0x02                 ; Enable IRQ12
-    and al, ~0x20               ; Enable Mouse Clock
+    and al, ~0x30               ; Enable Keyboard & Mouse Clocks
     push ax
     call kbc_wait_in
     mov al, 0x60                ; Write Command Byte
@@ -940,6 +1074,10 @@ mouse_driver_init:
     mov al, 0xF4
     call ps2_send_aux
 
+    call kbc_wait_in
+    mov al, 0xAE                ; Re-enable keyboard interface
+    out 0x64, al
+
     ; Unmask IRQ2 (cascade) on Master PIC (0x21) and IRQ12 (bit 4) on Slave PIC (0xA1)!
     in al, 0x21
     and al, ~0x04
@@ -948,16 +1086,6 @@ mouse_driver_init:
     and al, ~0x10
     out 0xA1, al
     sti
-
-    ; Hook Hardware IRQ12 (INT 74h) and Software INT 33h!
-    mov ax, 0x3574
-    int 0x21
-    mov [old_int74_off], bx
-    mov [old_int74_seg], es
-
-    mov dx, irq12_handler
-    mov ax, 0x2574
-    int 0x21
 
     mov ax, LOW_STUB_SEG
     mov es, ax

@@ -24,7 +24,7 @@ mz_header:
     dw ((DPMITEST_TOTAL_BYTES + 511) >> 9)
     dw 1                        ; +06: 1 relocation entry!
     dw 2                        ; +08: Header size = 2 paragraphs (32 bytes)
-    dw 256                      ; +0A: Min extra paragraphs (4 KB stack/BSS)
+    dw 384                      ; +0A: Min extra paragraphs (6 KB covers Initial SP 0x1800)
     dw 512                      ; +0C: Max extra paragraphs
     dw 0                        ; +0E: Initial SS (relative to load_seg)
     dw 0x1800                   ; +10: Initial SP
@@ -167,6 +167,9 @@ pm32_start:
     xor cx, cx
     int 0x31
     jc .fail32
+    mov [xms_hdl_hi - code_base], si
+    mov [xms_hdl_lo - code_base], di
+    mov byte [xms_live - code_base], 1
     ; Linear address returned in BX:CX, handle in SI:DI
     shl ebx, 16
     mov bx, cx                  ; EBX = 32-bit Extended Memory address (> 1 MB!)
@@ -188,6 +191,7 @@ pm32_start:
     mov ax, 0x0502
     int 0x31
     jc .fail32
+    mov byte [xms_live - code_base], 0
 
     ; 2. Map VESA 2.0 Linear Framebuffer physical address via INT 31h AX=0800h
     ;    (or use 0xA0000 32-bit flat SVGA aperture on banked-only VBE 1.2 cards!)
@@ -268,6 +272,15 @@ pm32_start:
 .fail_rw:
     mov bl, 6                   ; 6 = Framebuffer write/readback mismatch
 .fail_exit:
+    cmp byte [xms_live - code_base], 0
+    je .no_xms_leak
+    push ebx
+    mov si, [xms_hdl_hi - code_base]
+    mov di, [xms_hdl_lo - code_base]
+    mov ax, 0x0502
+    int 0x31
+    pop ebx
+.no_xms_leak:
     push ebx
     mov ax, 0x0003
     int 0x10
@@ -283,6 +296,10 @@ our_base_lo         dw 0
 our_base_hi         dw 0
 sel_code32          dw 0
 sel_flat32          dw 0
+xms_hdl_hi          dw 0
+xms_hdl_lo          dw 0
+xms_live            db 0
+                    db 0
 dpmi_entry          dd 0
 lfb_phys            dd 0
 

@@ -23,6 +23,17 @@
 start:
     cld
     mov ax, cs
+    dec ax
+    mov es, ax
+    mov bx, st_stack_top
+    add bx, 15
+    shr bx, 4
+    cmp [es:MCB_SIZE], bx
+    jae .mcb_ok
+    mov ax, 0x4C08
+    int 0x21
+.mcb_ok:
+    mov ax, cs
     mov ds, ax
     mov es, ax
 
@@ -35,6 +46,18 @@ start:
     mov [own_paras], bx
     mov ah, 0x4A
     int 0x21
+
+    ; Stamp active writable drive letter (A: or C:) into temp R/W & child tool paths
+    mov ah, 0x19
+    int 0x21
+    cmp al, 2                   ; D:+ (CD-ROM) -> keep C: for temp R/W test
+    ja .drv_stamped
+    add al, 'A'
+    mov [str_tmp_dir], al
+    mov [str_tmp_file], al
+    mov [path_sbtest], al
+    mov [path_dpmitest], al
+.drv_stamped:
 
     mov dx, msg_banner
     call pr_str

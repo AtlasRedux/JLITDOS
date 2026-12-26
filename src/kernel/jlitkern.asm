@@ -1,12 +1,12 @@
 ; =============================================================================
-; JLITDOS Transient Bootstrap Loader (JLITKERN.SYS, loaded at 0700:0000)
+; JLITDOS Transient Bootstrap Loader (JLITKERN.SYS, loaded at 1000:0000)
 ; src/kernel/jlitkern.asm
 ;
 ; Actions:
 ;   1. Enables A20 Gate (BIOS INT 15h + Fast Port 0x92 + 8042 KBC fallback)
 ;   2. Installs 1,520-byte Low-Memory Anchor (lowstub.bin) at 0061:0000
 ;   3. Copies HMA Resident Kernel (hmakern.bin) to FFFF:0010 (physical 0x100000)
-;   4. Jumps to FFFF:0010 (hma_kernel_init), freeing 0700:0000 completely!
+;   4. Jumps to FFFF:0010 (hma_kernel_init), freeing 1000:0000 completely!
 ; =============================================================================
 
 [BITS 16]
@@ -31,9 +31,12 @@ boot_entry:
     int 0x15
 
     in al, 0x92
+    cmp al, 0xFF
+    je .skip_p92
     or al, 0x02
     and al, 0xFE
     out 0x92, al
+.skip_p92:
 
     call verify_a20
     jnc .a20_ready
@@ -140,14 +143,26 @@ enable_a20_kbc:
     sti
     ret
 .wait_in:
+    push cx
+    mov cx, 8000
+.wi_lp:
     in al, 0x64
     test al, 2
-    jnz .wait_in
+    jz .wi_ok
+    loop .wi_lp
+.wi_ok:
+    pop cx
     ret
 .wait_out:
+    push cx
+    mov cx, 8000
+.wo_lp:
     in al, 0x64
     test al, 1
-    jz .wait_out
+    jnz .wo_ok
+    loop .wo_lp
+.wo_ok:
+    pop cx
     ret
 
 saved_drive     db 0x80

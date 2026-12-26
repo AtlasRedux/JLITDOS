@@ -39,6 +39,7 @@
 
 SECTION .mz_hdr start=0
 %define SETUP_FILE_BYTES    (32 + (setup_code_end - setup_code_base))
+%define SETUP_BSS_PARAS     ((setup_bss_end - setup_bss_start + 15) >> 4)
 
 mz_header:
     dw 0x5A4D                       ; 'MZ'
@@ -46,10 +47,10 @@ mz_header:
     dw ((SETUP_FILE_BYTES + 511) >> 9)
     dw 0                            ; 0 relocations (single 64 KB CS=DS=SS segment!)
     dw 2                            ; 2 paragraphs (32-byte header)
-    dw 2048                         ; Min extra paragraphs (32 KB BSS + stack)
+    dw SETUP_BSS_PARAS              ; Exact min extra paragraphs for BSS + 2 KB stack
     dw 4096                         ; Max extra paragraphs
     dw 0                            ; Initial SS (relative to load_seg -> SS == CS)
-    dw 0xFFFE                       ; Initial SP
+    dw setup_stack_top              ; Initial SP inside guaranteed BSS stack
     dw 0                            ; Checksum
     dw setup_entry                  ; Initial IP
     dw 0                            ; Initial CS (relative to load_seg)
@@ -102,10 +103,24 @@ setup_entry:
     shr eax, 4
     mov [dma_buf_seg], ax
 
-    ; Record current boot/source drive letter ('A' when booted from Setup floppy/CD)
+    ; Auto-detect source install media (<cur>:, A:, D:) containing \INSTALL\MBR.BIN
+    ; while never selecting target hard disk C: as source!
     mov ah, 0x19
     int 0x21
     add al, 'A'
+    cmp al, 'C'
+    je .try_src_a
+    call probe_install_src_drv
+    jnc .got_src_drv
+.try_src_a:
+    mov al, 'A'
+    call probe_install_src_drv
+    jnc .got_src_drv
+    mov al, 'D'
+    call probe_install_src_drv
+    jnc .got_src_drv
+    mov al, 'A'
+.got_src_drv:
     mov [src_drive_char], al
 
     ; Initialize VGA 80x25 Color Text Mode (03h), disable blink, hide cursor
@@ -891,13 +906,13 @@ run_full_installation:
     cmp byte [opt_drivers], 1
     jne .chk_utils
 
-    mov ax, 70
+    mov ax, 74
     mov si, st_step_drv
     mov bx, rel_jlitvbe
     call copy_rel_file_to_c
     jc near .fail
 
-    mov ax, 75
+    mov ax, 77
     mov si, st_step_drv
     mov bx, rel_jlitmous
     call copy_rel_file_to_c
@@ -1127,6 +1142,22 @@ write_mem_file:
     stc
     ret
 
+probe_install_src_drv:
+    ; Tests if "<AL>:\INSTALL\MBR.BIN" exists (CF=0 if present)
+    push ax
+    push cx
+    push dx
+    mov [src_drive_char], al
+    mov si, rel_mbr_bin
+    call build_src_path
+    mov dx, src_path_buf
+    mov ax, 0x4300
+    int 0x21
+    pop dx
+    pop cx
+    pop ax
+    ret
+
 build_src_path:
     ; DS:SI = relative path -> writes "<src_drive_char>:\<rel>" to src_path_buf
     push ax
@@ -1216,10 +1247,44 @@ encode_mbr_chs:
     pop eax
     ret
 
+; Strict LBA -> BIOS CHS translator for live disk I/O (NEVER clamps cylinder > 1023!)
+; In: EAX = LBA -> Out: CF=0 with BL=head, CL=sec|cyl_hi, CH=cyl_lo; CF=1 if >= 1024 cyls
+lba_to_chs_strict:
+    push eax
+    push edx
+    movzx ecx, word [hdd_spt]
+    test ecx, ecx
+    jz .bad
+    xor edx, edx
+    div ecx                         ; EAX = track, EDX = sec - 1
+    inc dl
+    mov cl, dl
+    movzx ebx, word [hdd_heads]
+    test ebx, ebx
+    jz .bad
+    xor edx, edx
+    div ebx                         ; EAX = cylinder, EDX = head
+    cmp eax, 1024
+    jae .bad
+    mov bl, dl
+    mov ch, al
+    shl ah, 6
+    or cl, ah
+    pop edx
+    pop eax
+    clc
+    ret
+.bad:
+    pop edx
+    pop eax
+    stc
+    ret
+
 hdd_read_dma_sec:
     ; Reads 1 sector at LBA=EAX from drive 0x80 into [dma_buf_seg:0000]
     pushad
     push es
+    mov bp, sp
     cmp byte [hdd_has_lba], 1
     jne .chs
     mov word [hdd_dap + 0], 0x0010
@@ -1234,8 +1299,10 @@ hdd_read_dma_sec:
     mov dl, 0x80
     int 0x13
     jnc .ok
+    mov eax, [ss:bp + 30]           ; Reload clean EAX after failed AH=42h
 .chs:
-    call encode_mbr_chs             ; BL=head, CL=sec|cyl_hi, CH=cyl_lo
+    call lba_to_chs_strict          ; BL=head, CL=sec|cyl_hi, CH=cyl_lo
+    jc .err
     mov dh, bl
     mov dl, 0x80
     mov es, [dma_buf_seg]
@@ -1258,6 +1325,7 @@ hdd_write_dma_sec:
     ; Writes 1 sector at LBA=EAX from [dma_buf_seg:0000] to drive 0x80
     pushad
     push es
+    mov bp, sp
     cmp byte [hdd_has_lba], 1
     jne .chs
     mov word [hdd_dap + 0], 0x0010
@@ -1273,8 +1341,10 @@ hdd_write_dma_sec:
     mov dl, 0x80
     int 0x13
     jnc .ok
+    mov eax, [ss:bp + 30]           ; Reload clean EAX after failed AH=43h
 .chs:
-    call encode_mbr_chs
+    call lba_to_chs_strict
+    jc .err
     mov dh, bl
     mov dl, 0x80
     mov es, [dma_buf_seg]
@@ -2467,6 +2537,10 @@ dst_path_buf    times 80 db 0
 setup_code_end:
 
 ; --- Uninitialized BSS inside the 64 KB MZ segment (0 bytes on disk!) ---
-SECTION .bss follows=.text nobits
+SECTION .bss vfollows=.text nobits
+setup_bss_start:
 raw_dma_area    resb 1024
 file_copy_buf   resb 8192
+setup_stack     resb 2048
+setup_stack_top:
+setup_bss_end:

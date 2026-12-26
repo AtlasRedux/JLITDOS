@@ -1,11 +1,11 @@
 ; =============================================================================
-; JLITDOS Clean-Room ISO-9660 (ECMA-119) / High Sierra Filesystem & CD-ROM API
+; JLITDOS ISO-9660 (ECMA-119) / High Sierra Filesystem & CD-ROM API
 ; src/kernel/iso9660.inc (Runs in HMA at FFFF:xxxx -> 0 B Conventional RAM!)
 ;
-; Written 100% from scratch against the public ECMA-119 (ISO-9660) standard
-; and standard DOS INT 2Fh AH=15h CD-ROM Extension interoperability interface.
+; Implements the ECMA-119 (ISO-9660) / High Sierra filesystem and standard
+; DOS INT 2Fh AH=15h CD-ROM Extension (MSCDEX v2.23) interface.
 ; Pairs with UMB-resident JLITCD.SYS ([0061:LS_CD_*]) to provide Drive D:
-; with ZERO bytes of Conventional RAM overhead!
+; with zero Conventional RAM overhead.
 ; =============================================================================
 
 ; -----------------------------------------------------------------------------
@@ -67,6 +67,7 @@ iso_ensure_mounted:
 .scan_pvd:
     mov [cs:iso_pending_seq], al
     mov byte [cs:iso_mounted], 0
+    mov byte [cs:iso_is_hsg], 0
 
     mov eax, 16                     ; Volume Descriptors start at CD LBA 16
     mov cx, 16                      ; Scan LBAs 16..31
@@ -124,6 +125,7 @@ iso_ensure_mounted:
     cmp byte [es:bx + 8], 0x01
     jne .next_vd
 
+    mov byte [cs:iso_is_hsg], 1
     mov [cs:iso_pvd_lba], eax
     mov edx, [es:bx + 88]
     mov [cs:iso_total_blocks], edx
@@ -131,6 +133,20 @@ iso_ensure_mounted:
     mov [cs:iso_root_lba], edx
     mov edx, [es:bx + 180 + 10]
     mov [cs:iso_root_len], edx
+    ; Copy High Sierra 11-char Volume Identifier (HSG PVD +48)
+    push si
+    push di
+    mov si, 48
+    mov di, iso_vol_label11
+    mov cx, 11
+.cp_hsg_lbl:
+    mov al, [es:bx + si]
+    mov [cs:di], al
+    inc si
+    inc di
+    loop .cp_hsg_lbl
+    pop di
+    pop si
     jmp .activate_mount
 
 .next_vd:
@@ -216,6 +232,20 @@ iso_resolve_parent_from_si:
 .walk:
     mov di, fat_name11
     call fat_format_component
+    ; Short-circuit "." so "D:\.\FILE" and ".\SETUP.EXE" from D:\ work
+    cmp word [cs:fat_name11], '. '
+    jne .not_iso_dot
+    cmp byte [cs:fat_name11 + 2], ' '
+    jne .not_iso_dot
+    cmp byte [ds:si], 0
+    jne .walk
+    mov eax, [cs:iso_cur_dir_lba]
+    cmp eax, [cs:iso_root_lba]
+    jne .ok
+    mov byte [cs:path_is_root], 1
+    jmp .ok
+
+.not_iso_dot:
     cmp byte [ds:si], 0
     je .ok
 
@@ -265,12 +295,43 @@ iso_find_in_dir:
     push di
     push bp
 
-    ; Special case: Volume ID query on D: at offset 0
+    ; Check Volume ID query sentinel (iso_scan_off == 0xFFFFFFFF or exclusive ATTR_VOLUME_ID at 0)
+    mov edx, [cs:iso_scan_off]
+    test byte [cs:dir_want_vol], ATTR_VOLUME_ID
+    jz .start_scan
+    mov eax, [cs:iso_cur_dir_lba]
+    cmp eax, [cs:iso_root_lba]
+    jne .no_vol_here
+    cmp edx, 0xFFFFFFFF
+    je .try_vol_lbl
     cmp byte [cs:dir_want_vol], ATTR_VOLUME_ID
     jne .start_scan
-    cmp dword [cs:iso_scan_off], 0
-    jne .miss
-    ; Return volume label from PVD!
+    test edx, edx
+    jnz .miss
+
+.try_vol_lbl:
+    ; Set next offset: 0x7FFFFFFF if exclusive Volume ID search, else 0 (continue dir records)
+    mov dword [cs:iso_next_off], 0
+    cmp byte [cs:dir_want_vol], ATTR_VOLUME_ID
+    jne .vol_match_chk
+    mov dword [cs:iso_next_off], 0x7FFFFFFF
+.vol_match_chk:
+    ; Wildcard-match CS:SI against CS:iso_vol_label11
+    push si
+    mov di, iso_vol_label11
+    mov cx, 11
+.vol_cmp_lp:
+    mov al, [cs:si]
+    cmp al, '?'
+    je .vol_ch_ok
+    cmp al, [cs:di]
+    jne .vol_no_match
+.vol_ch_ok:
+    inc si
+    inc di
+    loop .vol_cmp_lp
+    pop si
+    ; Matched volume label!
     push cs
     pop es
     mov di, iso_synth_dirent
@@ -290,12 +351,28 @@ iso_find_in_dir:
     loop .cp_vl
     pop si
     mov byte [cs:iso_synth_dirent + 11], ATTR_VOLUME_ID
-    mov dword [cs:iso_next_off], 0x7FFFFFFF
     mov bx, iso_synth_dirent
     jmp .hit
 
+.vol_no_match:
+    pop si
+    cmp byte [cs:dir_want_vol], ATTR_VOLUME_ID
+    je near .miss
+    xor edx, edx
+    jmp .rec_lp
+
+.no_vol_here:
+    cmp byte [cs:dir_want_vol], ATTR_VOLUME_ID
+    je near .miss
+    cmp edx, 0xFFFFFFFF
+    jne .rec_lp
+    xor edx, edx
+    jmp .rec_lp
+
 .start_scan:
-    mov edx, [cs:iso_scan_off]      ; EDX = current byte offset in directory extent
+    cmp edx, 0xFFFFFFFF
+    jne .rec_lp
+    xor edx, edx
 
 .rec_lp:
     cmp edx, [cs:iso_cur_dir_len]
@@ -326,8 +403,14 @@ iso_find_in_dir:
     add eax, ecx
     mov [cs:iso_next_off], eax
 
+    ; Directory Record File Flags offset: +25 in ISO-9660, +24 in High Sierra
+    mov bp, 25
+    cmp byte [cs:iso_is_hsg], 0
+    je .got_fl_off
+    dec bp
+.got_fl_off:
     ; Skip ISO Associated Files (flag bit 2 = 0x04)
-    test byte [es:di + 25], 0x04
+    test byte [es:di + bp], 0x04
     jnz .advance_rec
 
     ; Skip "." and ".." when scanning Root Directory (just like FAT16 Root Dir!)
@@ -367,11 +450,11 @@ iso_find_in_dir:
     mov [cs:iso_found_size], eax
 
     mov al, ATTR_READONLY
-    test byte [es:di + 25], 0x02    ; Directory flag?
+    test byte [es:di + bp], 0x02    ; Directory flag?
     jz .chk_hid
     or al, ATTR_DIRECTORY
 .chk_hid:
-    test byte [es:di + 25], 0x01    ; Existence/Hidden flag?
+    test byte [es:di + bp], 0x01    ; Existence/Hidden flag?
     jz .attr_done
     or al, ATTR_HIDDEN
 .attr_done:
@@ -605,8 +688,8 @@ iso_sft_read:
     jbe .sz_ok
     mov ecx, [cs:io_rem_bytes]
 .sz_ok:
-    ; Normalize user pointer when < 0xF000 (not HMA!) and offset >= 0xF000
-    cmp word [cs:io_user_seg], 0xF000
+    ; Normalize user pointer when < 0xF800 (never wrap HMA!) and offset >= 0xF000
+    cmp word [cs:io_user_seg], 0xF800
     jae .no_norm
     cmp word [cs:io_user_off], 0xF000
     jb .no_norm
@@ -637,7 +720,18 @@ iso_sft_read:
 
 .pop_es_done:
     pop es
-    jmp .read_done
+    cmp word [cs:io_done_bytes], 0
+    jne .read_done
+    mov ax, ERR_NOT_READY
+    pop es
+    pop bp
+    pop edi
+    pop esi
+    pop edx
+    pop ecx
+    pop ebx
+    stc
+    ret
 
 .eof_zero:
     xor ax, ax
@@ -656,7 +750,7 @@ iso_sft_read:
     ret
 
 ; =============================================================================
-; INT 2Fh AH=15h Clean-Room CD-ROM Extension Multiplex Handler (MSCDEX v2.23 API)
+; INT 2Fh AH=15h CD-ROM Extension Multiplex Handler (MSCDEX v2.23 API)
 ; =============================================================================
 iso_int2f_15_handler:
     push ds
@@ -668,6 +762,7 @@ iso_int2f_15_handler:
     pop ds
     jne .not_installed
 
+    cld
     cmp al, 0x00
     je .fn_00_inst_chk
     cmp al, 0x01
@@ -678,16 +773,18 @@ iso_int2f_15_handler:
     je .fn_03_abst_fn
     cmp al, 0x04
     je .fn_04_bibl_fn
+    cmp al, 0x05
+    je .fn_05_read_vtoc
     cmp al, 0x08
-    je .fn_08_abs_read
+    je near .fn_08_abs_read
     cmp al, 0x0B
-    je .fn_0b_drv_chk
+    je near .fn_0b_drv_chk
     cmp al, 0x0C
-    je .fn_0c_ver
+    je near .fn_0c_ver
     cmp al, 0x0D
-    je .fn_0d_letters
+    je near .fn_0d_letters
     cmp al, 0x10
-    je .fn_10_dev_req
+    je near .fn_10_dev_req
     iret
 
 .not_installed:
@@ -717,15 +814,23 @@ iso_int2f_15_handler:
     iret
 
 .fn_02_copy_fn:
+    cmp cx, 3
+    jne near .abs_bad_drv
+    pushad
     mov bp, 702
     jmp .read_pvd_37
 .fn_03_abst_fn:
+    cmp cx, 3
+    jne near .abs_bad_drv
+    pushad
     mov bp, 739
     jmp .read_pvd_37
 .fn_04_bibl_fn:
+    cmp cx, 3
+    jne near .abs_bad_drv
+    pushad
     mov bp, 776
 .read_pvd_37:
-    pushad
     push ds
     call iso_ensure_mounted
     jc .pvd_err
@@ -744,6 +849,8 @@ iso_int2f_15_handler:
     lodsb
     cmp al, ' '
     je .p37_end
+    cmp al, ';'
+    je .p37_end
     stosb
     loop .p37_lp
 .p37_end:
@@ -755,7 +862,58 @@ iso_int2f_15_handler:
 .pvd_err:
     pop ds
     popad
-    mov ax, ERR_INVALID_DRIVE
+    mov ax, ERR_NOT_READY
+    jmp .iret_stc
+
+.fn_05_read_vtoc:
+    ; CX = drive (3=D:), DX = VTOC sector index (0 -> LBA 16), ES:BX = 2048B buffer
+    ; Out: CF=0, AX=1 (PVD), AX=0xFF (Terminator), AX=0 (other)
+    cmp cx, 3
+    jne .abs_bad_drv
+    pushad
+    push ds
+    push es
+    mov di, bx                      ; Save caller ES:DI
+    mov bp, es
+    movzx eax, dx
+    add eax, 16
+    call iso_read_sector_2048       ; ES:BX -> 2048B sector in UMB
+    jc .vtoc_err
+    push es
+    pop ds
+    mov si, bx
+    mov es, bp
+    ; Classify Volume Descriptor type before movsd advances SI
+    xor dx, dx
+    mov al, [ds:si + 0]
+    cmp dword [ds:si + 1], 'CD00'
+    je .vtoc_got_type
+    cmp dword [ds:si + 9], 'CDRO'
+    jne .vtoc_copy
+    mov al, [ds:si + 8]
+.vtoc_got_type:
+    cmp al, 0x01
+    jne .vtoc_chk_term
+    mov dx, 1
+    jmp .vtoc_copy
+.vtoc_chk_term:
+    cmp al, 0xFF
+    jne .vtoc_copy
+    mov dx, 0x00FF
+.vtoc_copy:
+    mov cx, 512
+    rep movsd
+    mov bp, sp
+    mov [ss:bp + 4 + 28], dx        ; Set return AX in pushad frame (16-bit SP safe!)
+    pop es
+    pop ds
+    popad
+    jmp .iret_clc
+.vtoc_err:
+    pop es
+    pop ds
+    popad
+    mov ax, ERR_NOT_READY
     jmp .iret_stc
 
 .fn_08_abs_read:
@@ -866,6 +1024,7 @@ iso_int2f_15_handler:
 
 ; --- HMA Resident ISO-9660 State ---
 iso_mounted         db 0
+iso_is_hsg          db 0
 iso_mounted_seq     db 0
 iso_pending_seq     db 0
 iso_found_attr      db 0

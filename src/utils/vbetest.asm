@@ -115,6 +115,29 @@ start:
     int 0x21
 
 .set_svga:
+    ; Query Mode 0x101 WinGranularity so 4 KB / 16 KB / 64 KB banked cards step accurately!
+    push cs
+    pop es
+    mov ax, 0x4F01
+    mov cx, 0x0101
+    mov di, mode_info_buf
+    int 0x10
+    cmp ax, 0x004F
+    jne .vbe_fail
+    mov word [bank_step], 1
+    mov bx, [mode_info_buf + 0x04]
+    test bx, bx
+    jz .gran_ok
+    cmp bx, 64
+    jae .gran_ok
+    mov ax, 64
+    xor dx, dx
+    div bx
+    test ax, ax
+    jz .gran_ok
+    mov [bank_step], ax
+.gran_ok:
+
     mov ax, 0x4F02
     mov bx, 0x0101              ; 640x480x256 VESA SVGA
     int 0x10
@@ -124,31 +147,31 @@ start:
     ; Draw crisp 640x480 color bars + gradient across 5 x 64 KB banks (307,200 bytes)
     mov ax, 0xA000
     mov es, ax
-    xor bp, bp                  ; Pixel linear counter / row tracker
-    xor dx, dx                  ; Bank 0..4
+    xor bp, bp                  ; 64 KB bank index 0..4
 .bank_lp:
-    cmp dx, 5
+    cmp bp, 5
     jae .wait_view
-    push dx
+    mov ax, bp
+    mul word [bank_step]
+    mov dx, ax                  ; DX = bank_idx * (64 / WinGranularity)
     mov ax, 0x4F05
     xor bx, bx                  ; BH=0 Set Window A
     int 0x10
-    pop dx
 
     xor di, di
     mov cx, 32768               ; 65,536 bytes = 32,768 words
 .fill_bank:
-    ; Compute rich color pattern from bank DX & offset DI
+    ; Compute rich color pattern from bank BP & offset DI
     mov ax, di
     shr ax, 5
-    add al, dl
+    add ax, bp
     and al, 0x3F
     add al, 32                  ; Vivid VGA rainbow palette indices 32..95
     mov ah, al
     stosw
     loop .fill_bank
 
-    inc dx
+    inc bp
     jmp .bank_lp
 
 .wait_view:
@@ -159,14 +182,15 @@ start:
     jmp .restore_txt
 
 .auto_delay:
-    ; Wait ~6 BIOS timer ticks (~0.33s)
+    ; Wait ~5 BIOS timer ticks (~0.28s) using wrap-safe modular tick delta
     push es
     xor ax, ax
     mov es, ax
     mov ebx, [es:0x046C]
-    add ebx, 5
 .w_tk:
-    cmp [es:0x046C], ebx
+    mov eax, [es:0x046C]
+    sub eax, ebx
+    cmp eax, 5
     jb .w_tk
     pop es
 
@@ -219,6 +243,8 @@ print_hex32:
     ret
 
 auto_mode       db 0
+                db 0
+bank_step       dw 1
 lfb_addr        dd 0
 
 msg_hdr         db 13, 10, '=== JLITDOS UniVBE VESA 2.0 / 3.0 Diagnostic ===', 13, 10, '$'

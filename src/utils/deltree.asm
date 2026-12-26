@@ -23,8 +23,20 @@ DTA_STRIDE      equ 48
 start:
     cld
     mov ax, cs
+    dec ax
+    mov es, ax
+    mov bx, deltree_stack_top
+    add bx, 15
+    shr bx, 4
+    cmp [es:MCB_SIZE], bx
+    jae .mcb_ok
+    mov ax, 0x4C08
+    int 0x21
+.mcb_ok:
+    mov ax, cs
     mov ds, ax
     mov es, ax
+    mov sp, deltree_stack_top
 
     ; NUL-terminate PSP command tail at 0x0080
     mov si, 0x0081
@@ -348,11 +360,14 @@ del_tree_contents:
     mov dx, cur_dir
     mov ah, 0x3A
     int 0x21
-
-    ; Restore cur_dir
+    ; Restore cur_dir (POP and MOV preserve CF from INT 21h!)
     pop bx
     mov byte [cur_dir + bx], 0
-    jmp .rescan_dirs                    ; Rescan from start since directory entry was removed
+    jnc .rescan_dirs                    ; Rescan from start when directory entry was removed
+    ; RMDIR failed (e.g. active CWD or non-empty at max depth): restore DTA and continue!
+    mov dx, bp
+    mov ah, 0x1A
+    int 0x21
 
 .d_nx:
     mov ah, 0x4F
@@ -406,25 +421,40 @@ normalize_target:
     ret
 
 is_unsafe_root:
-    ; Returns CF=1 if target_buf is "", "\", "X:\", "X:", ".", or ".."
+    ; Returns CF=1 if target_buf is "", "\", "X:\", "X:", ".", "..", "*\.", or "*\.."
+    push bx
     push si
     push cx
     mov si, target_buf
     call strlen_si
     test cx, cx
     jz .bad
+    mov bx, cx
+    cmp byte [si + bx - 1], '.'
+    jne .not_trail_dot
+    cmp bx, 1
+    je .bad
+    cmp byte [si + bx - 2], '\'
+    je .bad
+    cmp byte [si + bx - 2], ':'
+    je .bad
+    cmp byte [si + bx - 2], '.'
+    jne .not_trail_dot
+    cmp bx, 2
+    je .bad
+    cmp byte [si + bx - 3], '\'
+    je .bad
+    cmp byte [si + bx - 3], ':'
+    je .bad
+.not_trail_dot:
     cmp cx, 1
     jne .chk2
     cmp byte [si], '\'
-    je .bad
-    cmp byte [si], '.'
     je .bad
     jmp .ok
 .chk2:
     cmp cx, 2
     jne .chk3
-    cmp word [si], 0x2E2E               ; ".."
-    je .bad
     cmp byte [si + 1], ':'              ; "C:"
     je .bad
     jmp .ok
@@ -439,11 +469,13 @@ is_unsafe_root:
     clc
     pop cx
     pop si
+    pop bx
     ret
 .bad:
     stc
     pop cx
     pop si
+    pop bx
     ret
 
 skip_ws:
@@ -458,6 +490,10 @@ skip_ws:
     jmp skip_ws
 
 skip_tok:
+    cmp byte [si], '/'
+    jne .st_lp
+    inc si
+.st_lp:
     mov al, [si]
     test al, al
     jz .st_r
@@ -465,8 +501,10 @@ skip_tok:
     je .st_r
     cmp al, 9
     je .st_r
+    cmp al, '/'
+    je .st_r
     inc si
-    jmp skip_tok
+    jmp .st_lp
 .st_r:
     ret
 
@@ -479,6 +517,8 @@ read_tok:
     cmp al, ' '
     je .rt_end
     cmp al, 9
+    je .rt_end
+    cmp al, '/'
     je .rt_end
     stosb
     inc si
@@ -589,3 +629,6 @@ target_buf      resb 128
 cur_dir         resb 224
 work_path       resb 224
 dta_stack       resb (MAX_DEPTH * DTA_STRIDE)
+alignb 16
+deltree_stack   resb 1024
+deltree_stack_top:

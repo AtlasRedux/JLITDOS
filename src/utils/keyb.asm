@@ -54,6 +54,15 @@ start:
     je .show_help
     cmp cx, 2
     jb .bad_layout
+    je .do_set_kb
+    mov dl, [si + 2]
+    cmp dl, ' '
+    jbe .do_set_kb
+    cmp dl, ','
+    je .do_set_kb
+    cmp dl, '/'
+    jne .bad_layout
+.do_set_kb:
     mov al, [si]
     mov ah, [si + 1]
     and ax, 0xDFDF              ; Uppercase 2-letter code ('no' -> 'NO')

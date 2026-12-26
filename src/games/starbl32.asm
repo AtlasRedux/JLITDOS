@@ -32,7 +32,7 @@ mz_hdr:
     dw ((STARBLIT_TOTAL_BYTES + 511) >> 9)
     dw 1                        ; 1 relocation
     dw 2                        ; 32-byte header
-    dw 256
+    dw 512                      ; Min extra paragraphs (8 KB covers Initial SP 0x2000)
     dw 512
     dw 0
     dw 0x2000                   ; Initial SP
@@ -109,9 +109,22 @@ game_entry:
     int 0x10
     cmp ax, 0x004F
     jne near .err_vbe
+    mov ax, [mode_info + 0x00]
+    and ax, 0x0091              ; Supported + Graphics + Linear Framebuffer
+    cmp ax, 0x0091
+    jne near .err_vbe
     mov al, [mode_info + 0x19]
+    cmp al, 32
+    je .bpp_ok
+    cmp al, 24
+    jne near .err_vbe
+.bpp_ok:
     mov [vbe_bpp], al
     movzx eax, word [mode_info + 0x10]
+    test eax, eax
+    jnz .pitch32_ok
+    mov eax, (SCR_W * 4)
+.pitch32_ok:
     mov [vbe_pitch], eax
     mov eax, [mode_info + 0x28]
     test eax, eax
@@ -294,6 +307,10 @@ pm32_game:
     mov dl, 0xFF
     int 0x21
     jz .update_sim
+    test al, al                 ; 0x00 extended key prefix -> consume scan code!
+    jz .poll_ext_scan
+    cmp al, 0xE0                ; 0xE0 extended key prefix -> consume scan code!
+    je .poll_ext_scan
     cmp al, 27                  ; ESC -> Exit!
     je near .clean_exit
     cmp al, 'q'
@@ -301,29 +318,40 @@ pm32_game:
     cmp al, 'Q'
     je near .clean_exit
     cmp al, ' '
-    jne .chk_left
+    jne .chk_ascii_move
     call try_fire_laser
     jmp .poll_keys
-.chk_left:
+.chk_ascii_move:
     cmp al, 'a'
     je .go_left
     cmp al, 'A'
-    je .go_left
-    cmp al, 0x4B                ; Left Arrow scan code
     je .go_left
     cmp al, 'd'
     je .go_right
     cmp al, 'D'
     je .go_right
-    cmp al, 0x4D                ; Right Arrow scan code
-    je .go_right
     cmp al, 'w'
     je .go_up
-    cmp al, 0x48
+    cmp al, 'W'
     je .go_up
     cmp al, 's'
     je .go_down
-    cmp al, 0x50
+    cmp al, 'S'
+    je .go_down
+    jmp .poll_keys
+
+.poll_ext_scan:
+    mov ah, 0x06
+    mov dl, 0xFF
+    int 0x21
+    jz .update_sim
+    cmp al, 0x4B                ; Left Arrow
+    je .go_left
+    cmp al, 0x4D                ; Right Arrow
+    je .go_right
+    cmp al, 0x48                ; Up Arrow
+    je .go_up
+    cmp al, 0x50                ; Down Arrow
     je .go_down
     jmp .poll_keys
 
@@ -380,6 +408,7 @@ pm32_game:
     cmp dword [G(frame_num)], 34
     jb .update_sim
     mov dword [G(frame_num)], 34
+    call opl3_silence
     mov ah, 0x06
     mov dl, 0xFF
     int 0x21
@@ -404,21 +433,33 @@ pm32_game:
     call render_explosions
     call render_player_ship
 
-    ; Wait for full VGA Vertical Retrace edge (0x3DA) & Blit 1.22 MB Backbuffer -> VESA 2.0 LFB!
+    ; Wait for full VGA Vertical Retrace edge (0x3DA, bounded timeout) & Blit Backbuffer -> VESA 2.0 LFB!
     mov dx, 0x03DA
+    mov ecx, 0x20000
 .vsync_end:
     in al, dx
     test al, 8
+    jz .vsync_wait_b
+    dec ecx
     jnz .vsync_end
+.vsync_wait_b:
+    mov ecx, 0x20000
 .vsync_begin:
     in al, dx
     test al, 8
-    jz .vsync_begin
+    jnz .vsync_done
+    dec ecx
+    jnz .vsync_begin
+.vsync_done:
 
     mov esi, [G(backbuf_ptr)]
     mov edi, [G(lfb_ptr)]
     cmp byte [G(vbe_bpp)], 24
     je .blit_24bpp
+
+    mov edx, [G(vbe_pitch)]
+    cmp edx, (SCR_W * 4)
+    jne .blit_32_pitched
 
     mov ecx, (SCR_W * SCR_H)
     push ds
@@ -428,6 +469,26 @@ pm32_game:
     mov es, ax
     cld
     rep movsd
+    pop es
+    pop ds
+    jmp .frame_loop
+
+.blit_32_pitched:
+    mov ebx, SCR_H
+    push ds
+    push es
+    mov ax, [G(sel_flat)]
+    mov ds, ax
+    mov es, ax
+    cld
+.b32_row:
+    push edi
+    mov ecx, SCR_W
+    rep movsd
+    pop edi
+    add edi, edx
+    dec ebx
+    jnz .b32_row
     pop es
     pop ds
     jmp .frame_loop
@@ -1104,6 +1165,10 @@ update_opl3_audio:
     shr eax, 3
     and eax, 7
     mov bx, [G(bass_seq) + eax*2]
+    mov ah, bh
+    and ah, ~0x20
+    mov al, 0xB0
+    call opl3_write_pm
     mov ah, bl
     mov al, 0xA0
     call opl3_write_pm

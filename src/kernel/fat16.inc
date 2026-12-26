@@ -16,8 +16,6 @@
 %define DBUF_DIR_OFF        0x0400
 %define DBUF_DATA_OFF       0x0600
 %define DBUF_BIOS_STACK_TOP 0x0FE0
-%define LS_BIOS_DAP         0x03C0
-%define LS_BIOS_SEC_BUF     0x03E0
 
 ; Per-Volume 44-byte Descriptor Offsets (Matches active_vol_state layout 1:1!)
 %define VD_MOUNTED          0   ; byte (0=unmounted, 1=mounted)
@@ -60,6 +58,7 @@ fat_init_from_bpb:
     mov cx, 256
     mov dx, MCB_OWNER_DOS
     call alloc_sys_umb_or_low
+    jc near .init_done
     mov [ds:LS_DISK_BUF_SEG], ax
     mov [cs:fat_buf_seg], ax
     dec ax
@@ -67,15 +66,23 @@ fat_init_from_bpb:
     mov dword [es:MCB_NAME], 'BUFF'
     mov dword [es:MCB_NAME + 4], 'ERS '
 
-    ; Allocate SFT table (MAX_SFT_ENTRIES * 32 = 1536 B = 96 paras) in UMB
-    mov cx, (MAX_SFT_ENTRIES * SFT_ENTRY_SIZE + 15) / 16
+    ; Allocate SFT table (16-byte DOS SFT chain header + MAX_SFT_ENTRIES * 32) in UMB
+    mov cx, (16 + MAX_SFT_ENTRIES * SFT_ENTRY_SIZE + 15) / 16
     mov dx, MCB_OWNER_DOS
     call alloc_sys_umb_or_low
-    mov [ds:LS_SFT_SEG], ax
-    mov [cs:sft_seg], ax
+    jc near .init_done
     mov [ds:LS_SYSVARS + 0x04], word 0
     mov [ds:LS_SYSVARS + 0x06], ax
-    dec ax
+    mov es, ax
+    mov dword [es:0x0000], 0xFFFFFFFF   ; End of DOS SFT chain
+    mov word  [es:0x0004], MAX_SFT_ENTRIES
+    mov dword [es:0x0006], 0
+    mov dword [es:0x000A], 0
+    mov word  [es:0x000E], 0
+    inc ax                              ; Internal 32-byte SFT array starts at +1 para
+    mov [ds:LS_SFT_SEG], ax
+    mov [cs:sft_seg], ax
+    sub ax, 2
     mov es, ax
     mov dword [es:MCB_NAME], 'FILE'
     mov dword [es:MCB_NAME + 4], 'S   '
@@ -325,13 +332,46 @@ fat_mount_slot_from_vbr:
     div ecx
     cmp eax, 2
     jb .bad
-    mov [cs:di + VD_TOT_CLUSTERS], ax
-
+    cmp eax, 65524
+    jbe .clus_cap_ok
+    mov eax, 65524
+.clus_cap_ok:
     mov byte [cs:di + VD_IS_FAT12], 0
-    cmp ax, 4085
-    jae .fat_type_ok
+    cmp eax, 4085
+    jae .chk_fat16_cap
     mov byte [cs:di + VD_IS_FAT12], 1
-.fat_type_ok:
+    ; Max clusters addressable by FAT12 = (secs_per_fat * 1024) / 3 - 2
+    push eax
+    movzx eax, word [cs:di + VD_SECS_PER_FAT]
+    shl eax, 10
+    xor edx, edx
+    mov ecx, 3
+    div ecx
+    cmp eax, 4
+    jb .pop_bad
+    sub eax, 2
+    mov ecx, eax
+    pop eax
+    cmp eax, ecx
+    jbe .store_tot_clus
+    mov eax, ecx
+    jmp .store_tot_clus
+
+.chk_fat16_cap:
+    ; Max clusters addressable by FAT16 = secs_per_fat * 256 - 2
+    movzx ecx, word [cs:di + VD_SECS_PER_FAT]
+    shl ecx, 8
+    cmp ecx, 4
+    jb .bad
+    sub ecx, 2
+    cmp eax, ecx
+    jbe .store_tot_clus
+    mov eax, ecx
+
+.store_tot_clus:
+    cmp eax, 2
+    jb .bad
+    mov [cs:di + VD_TOT_CLUSTERS], ax
     mov word [cs:di + VD_CWD_CLUSTER], 0
     mov byte [cs:di + VD_MOUNTED], 1
     cmp byte [cs:di + VD_DOS_DRV], 0
@@ -344,6 +384,8 @@ fat_mount_slot_from_vbr:
     popad
     clc
     ret
+.pop_bad:
+    pop eax
 .bad:
     popad
     stc
@@ -505,14 +547,16 @@ fat_get_active_cwd_ptr:
 .ret:
     ret
 
-; INT 21h AH=0Dh Disk Reset: flushes cache, refreshes CD-ROM state, AND live-probes C:
+; INT 21h AH=0Dh Disk Reset: flushes cache, refreshes CD-ROM state, AND live-probes A:/C:
 fat_disk_reset:
     push ax
     cmp byte [cs:active_vol_idx], 3
     je .skip_fat_fl
     call fat_flush_cache
+    call fat_sync_active_to_slot
 .skip_fat_fl:
     mov word [cs:cached_fat_idx], 0xFFFF
+    mov dword [cs:sec_cache_lba], 0xFFFFFFFF
     mov byte [cs:iso_mounted], 0
     test byte [cs:init_boot_bios_drv], 0x80
     jnz .booted_from_c
@@ -521,10 +565,12 @@ fat_disk_reset:
     pop ax
     ret
 .booted_from_c:
-    ; Booted from C: -> allow floppy change re-probe on next A: access
-    cmp byte [cs:active_vol_idx], 0
-    je .keep_a
+    ; Booted from C: -> allow floppy change re-probe on next A: access (even if A: was active)
     mov byte [cs:vol_slot_a + VD_MOUNTED], 0
+    cmp byte [cs:active_vol_idx], 0
+    jne .keep_a
+    mov byte [cs:vol_mounted], 0
+    mov byte [cs:active_vol_idx], 0xFF
 .keep_a:
     pop ax
     ret
@@ -571,29 +617,39 @@ fat_probe_hdd_c:
     jne .restore
 
     ; Scan 4 MBR partition entries at 0x1BE..0x1FE for FAT16/FAT12 partition
+    ; Prefer active (bootable, bit 7 set) FAT partition; fall back to first FAT partition.
+    xor di, di                  ; DI = fallback first matching entry (0 = none)
     mov si, DBUF_DIR_OFF + 0x01BE
     mov cx, 4
 .pt_lp:
     mov al, [es:si + 4]         ; Partition type
     cmp al, 0x06                ; FAT16B (>= 32 MB)
-    je .pt_found
+    je .pt_cand
     cmp al, 0x04                ; FAT16 (< 32 MB)
-    je .pt_found
+    je .pt_cand
     cmp al, 0x0E                ; FAT16B LBA
-    je .pt_found
+    je .pt_cand
     cmp al, 0x01                ; FAT12
-    je .pt_found
+    jne .pt_next
+.pt_cand:
+    cmp dword [es:si + 8], 0
+    je .pt_next
+    cmp dword [es:si + 12], 0
+    je .pt_next
+    test byte [es:si + 0], 0x80
+    jnz .pt_found
+    test di, di
+    jnz .pt_next
+    mov di, si
 .pt_next:
     add si, 16
     loop .pt_lp
-    jmp .restore
+    test di, di
+    jz .restore
+    mov si, di
 
 .pt_found:
     mov eax, [es:si + 8]        ; Partition start LBA
-    test eax, eax
-    jz .pt_next
-    cmp dword [es:si + 12], 0
-    je .pt_next
 
     mov bx, DBUF_DIR_OFF
     call disk_read_sector       ; Read Partition VBR into es:DBUF_DIR_OFF
@@ -734,14 +790,21 @@ disk_read_sector:
     call LOW_STUB_SEG:LS_CALL_INT13
     jnc .copy_out
 .chs:
-    xor edx, edx
+    mov eax, [cs:sec_req_lba]
     movzx ecx, word [cs:bpb_spt]
+    test ecx, ecx
+    jz .chs_r_err
+    movzx ebx, word [cs:bpb_heads]
+    test ebx, ebx
+    jz .chs_r_err
+    xor edx, edx
     div ecx
     inc dl
     mov cl, dl
     xor edx, edx
-    movzx ebx, word [cs:bpb_heads]
     div ebx
+    cmp eax, 1024
+    jae .chs_r_err
     mov dh, dl
     mov ch, al
     shl ah, 6
@@ -750,6 +813,9 @@ disk_read_sector:
     mov ax, 0x0201
     mov dl, [cs:boot_bios_drive]
     call LOW_STUB_SEG:LS_CALL_INT13
+    jmp short .copy_out
+.chs_r_err:
+    stc
 
 .copy_out:
     cli
@@ -830,14 +896,21 @@ disk_write_sector:
     call LOW_STUB_SEG:LS_CALL_INT13
     jnc .done
 .chs:
-    xor edx, edx
+    mov eax, [cs:sec_req_lba]
     movzx ecx, word [cs:bpb_spt]
+    test ecx, ecx
+    jz .chs_w_err
+    movzx ebx, word [cs:bpb_heads]
+    test ebx, ebx
+    jz .chs_w_err
+    xor edx, edx
     div ecx
     inc dl
     mov cl, dl
     xor edx, edx
-    movzx ebx, word [cs:bpb_heads]
     div ebx
+    cmp eax, 1024
+    jae .chs_w_err
     mov dh, dl
     mov ch, al
     shl ah, 6
@@ -846,6 +919,9 @@ disk_write_sector:
     mov ax, 0x0301
     mov dl, [cs:boot_bios_drive]
     call LOW_STUB_SEG:LS_CALL_INT13
+    jmp short .done
+.chs_w_err:
+    stc
 
 .done:
     cli
@@ -1338,12 +1414,27 @@ fat_resolve_parent:
     ; Parse next component into CS:fat_name11
     mov di, fat_name11
     call fat_format_component
+    ; Short-circuit "." so ".\PROG" and "CD ." work even in Root Directory (AX == 0)!
+    cmp word [cs:fat_name11], '. '
+    jne .not_dot_comp
+    cmp byte [cs:fat_name11 + 2], ' '
+    jne .not_dot_comp
+    cmp byte [ds:si], 0
+    jne .walk_components
+    test ax, ax
+    jnz .ok_parent
+    mov byte [cs:path_is_root], 1
+    jmp .ok_parent
+
+.not_dot_comp:
     ; If [ds:si] == 0, this component is the final target!
     cmp byte [ds:si], 0
     je .ok_parent
 
     ; Otherwise, look up CS:fat_name11 as a SUBDIRECTORY inside dir cluster AX!
     push si
+    mov word [cs:dir_start_idx], 0
+    mov byte [cs:dir_want_vol], 0
     mov si, fat_name11
     call fat_find_in_dir        ; In: AX=dir_clus, CS:SI=name11 -> Out: CF=0, ES:BX=entry
     pop si
@@ -1396,6 +1487,7 @@ fat_find_in_dir:
     push cx
     mov bx, DBUF_DIR_OFF
     call disk_read_sector
+    jc .pop_cx_miss
     call .scan_16_entries
     pop cx
     jnc .hit
@@ -1420,6 +1512,7 @@ fat_find_in_dir:
     push cx
     mov bx, DBUF_DIR_OFF
     call disk_read_sector
+    jc .pop_cx_miss
     call .scan_16_entries
     pop cx
     jnc .hit
@@ -1432,6 +1525,10 @@ fat_find_in_dir:
     call fat_get_next_cluster
     mov bp, ax
     jmp .clus_lp
+
+.pop_cx_miss:
+    pop cx
+    jmp .miss
 
 .hit:
     pop bp
@@ -1463,10 +1560,13 @@ fat_find_in_dir:
     jb .e16_next
     cmp byte [es:bx], 0xE5
     je .e16_next
-    ; Check attribute exclusion (skip Volume ID unless explicitly requested)
-    mov di, ax                  ; save low word of EAX? Wait: push eax!
+    ; Skip VFAT Long Filename entries (attr & 0x0F == 0x0F) and check Volume ID
     push eax
     mov al, [es:bx + 11]
+    mov ah, al
+    and ah, 0x0F
+    cmp ah, 0x0F
+    je .pop_next
     test al, ATTR_VOLUME_ID
     jz .match_name
     test byte [cs:dir_want_vol], ATTR_VOLUME_ID
@@ -1540,6 +1640,7 @@ fat_alloc_dir_entry:
     push cx
     mov bx, DBUF_DIR_OFF
     call disk_read_sector
+    jc .alloc_pop_full
     call .find_free_slot
     pop cx
     jnc .got_slot
@@ -1557,6 +1658,7 @@ fat_alloc_dir_entry:
     push cx
     mov bx, DBUF_DIR_OFF
     call disk_read_sector
+    jc .alloc_pop_full
     call .find_free_slot
     pop cx
     jnc .got_slot
@@ -1588,11 +1690,19 @@ fat_alloc_dir_entry:
 .z_lp:
     mov bx, DBUF_DIR_OFF
     call disk_write_sector
+    jc .alloc_pop_eax_full
     inc eax
     loop .z_lp
     pop eax
     mov bx, DBUF_DIR_OFF
     jmp .got_slot
+
+.alloc_pop_eax_full:
+    pop eax
+    jmp .full
+.alloc_pop_full:
+    pop cx
+    jmp .full
 
 .next_bp:
     mov bp, ax
@@ -1743,6 +1853,7 @@ fat_sft_read:
     mov es, [cs:fat_buf_seg]
     mov bx, DBUF_DATA_OFF
     call disk_read_sector
+    jc .read_io_err
 
     ; Bytes to copy from this sector = min(512 - EDX, io_rem_bytes)
     mov ecx, 512
@@ -1751,8 +1862,8 @@ fat_sft_read:
     jbe .cp_sz_ok
     mov ecx, [cs:io_rem_bytes]
 .cp_sz_ok:
-    ; Only normalize user pointer when < 0xF000 (not HMA!) and offset >= 0xFC00
-    cmp word [cs:io_user_seg], 0xF000
+    ; Only normalize user pointer when < 0xF800 (never wrap HMA 0xFFFF!) and offset >= 0xFC00
+    cmp word [cs:io_user_seg], 0xF800
     jae .no_norm_ptr
     cmp word [cs:io_user_off], 0xFC00
     jb .no_norm_ptr
@@ -1770,6 +1881,7 @@ fat_sft_read:
     mov es, [cs:io_user_seg]
     mov di, [cs:io_user_off]
     push cx
+    cld
     rep movsb
     pop cx
     mov [cs:io_user_off], di
@@ -1782,6 +1894,21 @@ fat_sft_read:
     sub [cs:io_rem_bytes], ecx
     add [cs:io_done_bytes], cx
     jmp .read_chunk_lp
+
+.read_io_err:
+    pop es
+    cmp word [cs:io_done_bytes], 0
+    jne .read_done
+    mov ax, ERR_READ_FAULT
+    pop es
+    pop bp
+    pop edi
+    pop esi
+    pop edx
+    pop ecx
+    pop ebx
+    stc
+    ret
 
 .eof_zero:
     xor ax, ax
@@ -1852,6 +1979,14 @@ fat_sft_write:
     xor edx, edx
     div ebx                     ; EAX = target_clus_idx, EDX = offset_in_cluster
 
+    ; Walk from cached SFT_CUR_CLUSTER when forward/same, else rewind to SFT_START_CLUSTER
+    mov bp, [es:si + SFT_CUR_CLUSTER]
+    mov cx, [es:si + SFT_CUR_CLUSTER_IDX]
+    cmp bp, 2
+    jb .w_rewind
+    cmp ax, cx
+    jae .w_walk
+.w_rewind:
     mov bp, [es:si + SFT_START_CLUSTER]
     xor cx, cx
 .w_walk:
@@ -1907,9 +2042,10 @@ fat_sft_write:
     je .skip_preread
     mov bx, DBUF_DATA_OFF
     call disk_read_sector
+    jc .write_io_err
 .skip_preread:
-    ; Only normalize user pointer when < 0xF000 (not HMA!) and offset >= 0xFC00
-    cmp word [cs:io_user_seg], 0xF000
+    ; Only normalize user pointer when < 0xF800 (never wrap HMA 0xFFFF!) and offset >= 0xFC00
+    cmp word [cs:io_user_seg], 0xF800
     jae .no_norm_ptr
     cmp word [cs:io_user_off], 0xFC00
     jb .no_norm_ptr
@@ -1925,6 +2061,7 @@ fat_sft_write:
     mov di, DBUF_DATA_OFF
     add di, dx
     push cx
+    cld
     rep movsb
     pop cx
     mov [cs:io_user_off], si
@@ -1934,6 +2071,7 @@ fat_sft_write:
     ; Write updated sector to disk
     mov bx, DBUF_DATA_OFF
     call disk_write_sector
+    jc .write_io_err
     pop es
 
     add [es:si + SFT_FILE_POS], ecx
@@ -1947,14 +2085,101 @@ fat_sft_write:
     add [cs:io_done_bytes], cx
     jmp .write_lp
 
+.write_io_err:
+    pop es
+    call fat_flush_cache
+    cmp word [cs:io_done_bytes], 0
+    jne .write_done_noflush
+    mov ax, ERR_GEN_FAILURE
+    pop es
+    pop bp
+    pop edi
+    pop esi
+    pop edx
+    pop ecx
+    pop ebx
+    stc
+    ret
+
 .truncate_at_pos:
-    ; DOS semantics: Write with CX=0 truncates file at current SFT_FILE_POS!
+    ; DOS semantics: Write with CX=0 truncates/resizes file at current SFT_FILE_POS
+    ; and frees any surplus FAT clusters past the new EOF!
+    mov word [cs:io_done_bytes], 0
     mov eax, [es:si + SFT_FILE_POS]
     mov [es:si + SFT_FILE_SIZE], eax
     or word [es:si + SFT_FLAGS], 1
-    mov word [cs:io_done_bytes], 0
+    test eax, eax
+    jnz .trunc_nonempty
+    ; Truncating to 0 bytes: free entire cluster chain!
+    mov ax, [es:si + SFT_START_CLUSTER]
+    mov word [es:si + SFT_START_CLUSTER], 0
+    mov word [es:si + SFT_CUR_CLUSTER], 0
+    mov word [es:si + SFT_CUR_CLUSTER_IDX], 0
+    call fat_free_chain
+    jmp .stamp_write_time
+
+.trunc_nonempty:
+    ; Compute 0-based index of last needed cluster = (pos - 1) / cluster_bytes
+    dec eax
+    movzx ebx, byte [cs:bpb_sec_per_clus]
+    shl ebx, 9
+    xor edx, edx
+    div ebx                     ; AX = last needed cluster index
+    cmp word [es:si + SFT_START_CLUSTER], 2
+    jae .tr_have_first
+    push ax
+    call fat_alloc_cluster
+    mov bp, ax
+    pop ax
+    jc .write_done
+    mov [es:si + SFT_START_CLUSTER], bp
+.tr_have_first:
+    mov bp, [es:si + SFT_START_CLUSTER]
+    xor cx, cx
+.tr_walk:
+    cmp cx, ax
+    je .tr_cut_tail
+    push ax
+    mov ax, bp
+    call fat_get_next_cluster
+    cmp ax, 0xFFF8
+    jb .tr_nx_ok
+    call fat_alloc_cluster
+    jc .tr_oom_pop
+    mov dx, ax
+    mov ax, bp
+    call fat_set_cluster
+    mov ax, dx
+.tr_nx_ok:
+    mov bp, ax
+    pop ax
+    inc cx
+    jmp .tr_walk
+.tr_oom_pop:
+    pop ax
+    jmp .write_done
+.tr_cut_tail:
+    mov [es:si + SFT_CUR_CLUSTER], bp
+    mov [es:si + SFT_CUR_CLUSTER_IDX], cx
+    mov ax, bp
+    call fat_get_next_cluster
+    mov cx, ax                  ; CX = first surplus cluster (if < 0xFFF8)
+    mov ax, bp
+    mov dx, 0xFFFF
+    call fat_set_cluster        ; Mark BP as end-of-chain
+    mov ax, cx
+    call fat_free_chain         ; Free any tail clusters!
+    jmp .stamp_write_time
 
 .write_done:
+    cmp word [cs:io_done_bytes], 0
+    je .flush_w_out
+.stamp_write_time:
+    mov es, [cs:sft_seg]
+    call dos_get_packed_datetime
+    mov [es:si + SFT_TIME], cx
+    mov [es:si + SFT_DATE], dx
+.flush_w_out:
     call fat_flush_cache
 .write_done_noflush:
     mov ax, [cs:io_done_bytes]
@@ -1991,15 +2216,30 @@ fat_sft_commit_dir:
     mov di, [es:si + SFT_DIR_OFFSET]
     mov cx, [es:si + SFT_START_CLUSTER]
     mov edx, [es:si + SFT_FILE_SIZE]
-    and word [es:si + SFT_FLAGS], ~1
+    mov bp, [es:si + SFT_TIME]
+    push si
+    mov si, [es:si + SFT_DATE]
 
+    push es
     mov es, [cs:fat_buf_seg]
     mov bx, DBUF_DIR_OFF
     call disk_read_sector
+    jc .commit_io_err
+    mov [es:DBUF_DIR_OFF + di + 22], bp
+    mov [es:DBUF_DIR_OFF + di + 24], si
     mov [es:DBUF_DIR_OFF + di + 26], cx
     mov [es:DBUF_DIR_OFF + di + 28], edx
     or byte [es:DBUF_DIR_OFF + di + 11], ATTR_ARCHIVE
     call disk_write_sector
+    jc .commit_io_err
+    pop es
+    pop si
+    ; Clear dirty flag only after directory entry is written cleanly
+    and word [es:si + SFT_FLAGS], ~1
+    jmp .done
+.commit_io_err:
+    pop es
+    pop si
 .done:
     pop es
     popad

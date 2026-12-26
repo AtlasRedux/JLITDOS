@@ -25,6 +25,22 @@ MAX_DIR_STACK   equ 256
 start:
     cld
     mov ax, cs
+    dec ax
+    mov es, ax
+    mov bx, chkdsk_stack_top
+    add bx, 15
+    shr bx, 4
+    cmp [es:MCB_SIZE], bx
+    jae .mcb_ok
+    mov ax, cs
+    mov ds, ax
+    mov dx, msg_oom
+    mov ah, 0x09
+    int 0x21
+    mov ax, 0x4C08
+    int 0x21
+.mcb_ok:
+    mov ax, cs
     mov ds, ax
     mov es, ax
 
@@ -136,18 +152,30 @@ start:
     cmp word [es:510], 0xAA55
     jne near .err_unfmt
     mov si, 0x01BE
+    xor di, di
     mov cx, 4
 .pt_lp:
     mov al, [es:si + 4]
     cmp al, 0x06
-    je .pt_ok
+    je .pt_cand
     cmp al, 0x04
-    je .pt_ok
+    je .pt_cand
     cmp al, 0x0E
+    jne .pt_nx
+.pt_cand:
+    cmp dword [es:si + 8], 0
+    je .pt_nx
+    cmp byte [es:si], 0x80
     je .pt_ok
+    test di, di
+    jnz .pt_nx
+    mov di, si
+.pt_nx:
     add si, 16
     loop .pt_lp
-    jmp .err_unfmt
+    test di, di
+    jz .err_unfmt
+    mov si, di
 .pt_ok:
     mov eax, [es:si + 8]
     test eax, eax
@@ -179,12 +207,20 @@ start:
     mov [bytes_per_clus], eax
 
     movzx eax, word [vbr_buf + 0x0E]    ; reserved_secs
+    test eax, eax
+    jz near .err_unfmt
     mov [reserved_secs], eax
     movzx eax, byte [vbr_buf + 0x10]    ; num_fats
+    test eax, eax
+    jz near .err_unfmt
     mov [num_fats], al
     movzx eax, word [vbr_buf + 0x11]    ; root_entries
     mov [root_entries], eax
     movzx eax, word [vbr_buf + 0x16]    ; secs_per_fat
+    test eax, eax
+    jz near .err_unfmt
+    cmp eax, 256
+    ja near .err_unfmt
     mov [secs_per_fat], eax
 
     movzx eax, word [vbr_buf + 0x13]    ; total_secs16
@@ -219,6 +255,8 @@ start:
     mov eax, [data_lba]
     sub eax, [vbr_lba]
     mov ebx, [total_secs]
+    cmp ebx, eax
+    jbe near .err_unfmt
     sub ebx, eax
     xor edx, edx
     mov eax, ebx
@@ -326,6 +364,8 @@ start:
 
     ; Scan Root Directory sectors
     mov word [dir_sp], 0
+    mov byte [scanning_root], 1
+    mov byte [dir_end_flag], 0
     mov ecx, [root_secs]
     mov eax, [root_lba]
 .root_lp:
@@ -336,18 +376,23 @@ start:
     call scan_dir_sector
     pop ecx
     pop eax
+    cmp byte [dir_end_flag], 1
+    je .start_sub_scan
     inc eax
     dec ecx
     jnz .root_lp
 
-    ; Iteratively scan all queued subdirectories
+.start_sub_scan:
+    mov byte [scanning_root], 0
+    ; Iteratively scan all queued subdirectories (zero-extend cluster into EAX!)
 .sub_lp:
     cmp word [dir_sp], 0
     je .scan_lost
     dec word [dir_sp]
     mov bx, [dir_sp]
     shl bx, 1
-    mov ax, [dir_stack + bx]            ; Subdir start cluster
+    movzx eax, word [dir_stack + bx]    ; Subdir start cluster (zero-extended!)
+    mov byte [dir_end_flag], 0
 .sub_clus_lp:
     cmp ax, 2
     jb .sub_lp
@@ -368,16 +413,27 @@ start:
     call scan_dir_sector
     pop ecx
     pop eax
+    cmp byte [dir_end_flag], 1
+    je .sub_dir_ended
     inc eax
     dec ecx
     jnz .sub_sec_lp
     pop ax
     call fat_get                        ; AX = next cluster
+    movzx eax, ax
     call is_eof_cluster
     jnc .sub_clus_lp
     jmp .sub_lp
+.sub_dir_ended:
+    pop ax
+    jmp .sub_lp
 
 .scan_lost:
+    ; If directory traversal queue overflowed, never free unvisited clusters!
+    cmp byte [dir_stack_ovf], 0
+    je .lost_init
+    mov byte [opt_fix], 0
+.lost_init:
     ; Walk FAT1 entries 2..max_cluster for free, bad, and lost (orphaned) clusters
     mov ecx, 2
 .lost_lp:
@@ -612,10 +668,15 @@ start:
     int 0x21
 
 .err_io_pop3:
-    add sp, 2
 .err_io_pop2:
-    add sp, 4
 .err_io:
+    mov sp, chkdsk_stack_top
+    cmp word [fat_seg], 0
+    je .no_fseg_free
+    mov es, [fat_seg]
+    mov ah, 0x49
+    int 0x21
+.no_fseg_free:
     mov dx, msg_err_io
     jmp .err_exit
 .err_unfmt:
@@ -657,7 +718,7 @@ scan_dir_sector:
 .e_lp:
     mov al, [si]
     test al, al
-    jz .done                            ; 0x00 = end of directory
+    jz .end_marker                      ; 0x00 = end of directory
     cmp al, 0xE5
     je .next                            ; Deleted entry
     mov bl, [si + 11]                   ; Attributes
@@ -665,7 +726,9 @@ scan_dir_sector:
     je .next
     test bl, ATTR_VOLUME_ID
     jz .not_vol
-    ; Capture volume label
+    cmp byte [scanning_root], 1
+    jne .next
+    ; Capture root volume label
     push si
     push cx
     mov di, vol_label
@@ -699,7 +762,10 @@ scan_dir_sector:
     ; Queue subdir cluster for traversal if space remains
     mov bx, [dir_sp]
     cmp bx, MAX_DIR_STACK
-    jae .next
+    jb .push_dir
+    mov byte [dir_stack_ovf], 1
+    jmp .next
+.push_dir:
     shl bx, 1
     mov [dir_stack + bx], ax
     inc word [dir_sp]
@@ -724,6 +790,9 @@ scan_dir_sector:
     add si, 32
     dec cx
     jnz .e_lp
+    jmp .done
+.end_marker:
+    mov byte [dir_end_flag], 1
 .done:
     pop es
     pop di
@@ -1025,6 +1094,7 @@ write_sec_dma:
 do_sec_io:
     pushad
     push es
+    mov bp, sp
     cmp byte [has_lba], 1
     jne .chs_io
     mov byte [dap + 0], 16
@@ -1045,6 +1115,7 @@ do_sec_io:
 .lba_go:
     int 0x13
     jnc .ok
+    mov eax, [ss:bp + 30]
 .chs_io:
     ; Convert LBA EAX -> CHS
     xor edx, edx
@@ -1055,6 +1126,8 @@ do_sec_io:
     xor edx, edx
     movzx ebx, word [heads]
     div ebx
+    cmp eax, 1024
+    jae .fail
     mov dh, dl                          ; Head
     mov ch, al                          ; Cylinder low 8
     shl ah, 6
@@ -1225,6 +1298,9 @@ is_fat12        db 0
 opt_fix         db 0
 fat_dirty       db 0
 did_repair      db 0
+dir_stack_ovf   db 0
+scanning_root   db 0
+dir_end_flag    db 0
 io_is_write     db 0
 num_fats        db 2
 spt             dw 63

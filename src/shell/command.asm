@@ -18,8 +18,25 @@
 start:
     cld
     mov ax, cs
+    dec ax
+    mov es, ax
+    mov bx, shell_stack_top
+    add bx, 15
+    shr bx, 4
+    cmp [es:MCB_SIZE], bx
+    jae .mcb_ok
+    mov ax, 0x4C08
+    int 0x21
+.mcb_ok:
+    mov ax, cs
     mov ds, ax
     mov es, ax
+
+    ; Zero BSS scratch buffers + stack before switching SP into BSS
+    mov di, bss_start
+    mov cx, (shell_stack_top - bss_start)
+    xor al, al
+    rep stosb
 
     ; Shrink our UMB MCB down to exact shell_end + 1 KB stack (so remaining UMB stays free!)
     mov sp, shell_stack_top
@@ -28,6 +45,10 @@ start:
     shr bx, 4
     mov ah, 0x4A
     int 0x21
+
+    mov byte [echo_state], 1
+    mov word [saved_stdout_h], 0xFFFF
+    mov byte [dir_drv_idx], 2
 
     ; Restore default MS-DOS 6.22 memory allocation strategy for user programs:
     ; First-Fit Low (0x00) + UMB Unlinked (0x00) -> 636 KB clean Conventional RAM!
@@ -42,7 +63,8 @@ start:
     mov byte [is_primary], 0
     mov si, 0x0081
     movzx cx, byte [0x0080]
-    jcxz .interactive_init
+    test cx, cx
+    jz near .interactive_init
     add cx, si
     mov bx, cx
     mov byte [bx], 0            ; NUL-terminate command tail
@@ -53,9 +75,13 @@ start:
     jz .interactive_init
     cmp al, ' '
     je .scan_tail
+    cmp al, 9
+    je .scan_tail
     cmp al, '/'
     jne .scan_tail
     lodsb
+    test al, al
+    jz .interactive_init
     call to_upper
     cmp al, 'P'
     je .set_primary
@@ -72,10 +98,21 @@ start:
     mov [es:LS_SHELL_PSP], cs
     pop es
 
-    ; Stamp boot drive letter into AUTOEXEC.BAT & fallback search directories
+    ; Query true boot drive via INT 21h AX=3305h (DL: 1=A:, 3=C:)
+    mov ax, 0x3305
+    int 0x21
+    mov al, dl
+    cmp al, 1
+    jb .fallback_cur_drv
+    cmp al, 26
+    ja .fallback_cur_drv
+    add al, 'A' - 1
+    jmp .stamp_boot_drv
+.fallback_cur_drv:
     mov ah, 0x19
     int 0x21
     add al, 'A'
+.stamp_boot_drv:
     mov [autoexec_path], al
     mov [boot_dir_dos], al
     mov [boot_dir_games], al
@@ -94,15 +131,24 @@ start:
     jmp .main_loop
 
 .run_single_c:
-    ; Copy remainder at SI into cmd_line_buf, execute once, and exit!
+    ; Copy remainder at SI into cmd_line_buf, execute once, and propagate exit code!
+    cmp byte [si], ' '
+    jne .cp_c_init
+    inc si
+.cp_c_init:
     mov di, cmd_line_buf
+    mov cx, 126
 .cp_c:
     lodsb
     stosb
     test al, al
-    jnz .cp_c
+    jz .exec_c
+    loop .cp_c
+    mov byte [di], 0
+.exec_c:
     call execute_command_line
-    mov ax, 0x4C00
+    mov al, [last_exit_code]
+    mov ah, 0x4C
     int 0x21
 
 .interactive_init:
@@ -118,23 +164,8 @@ start:
     mov ah, 0x1A
     int 0x21
 
-    ; Print prompt "C:\[DIR]>"
-    mov ah, 0x19
-    int 0x21
-    add al, 'A'
-    call putc
-    mov al, ':'
-    call putc
-    mov al, '\'
-    call putc
-    mov si, cwd_buf
-    xor dl, dl
-    mov ah, 0x47
-    int 0x21
-    mov si, cwd_buf
-    call print_asciiz
-    mov al, '>'
-    call putc
+    ; Render %PROMPT% (supports $P, $G, $L, $B, $N, $$, $_; defaults to $P$G)
+    call print_prompt_str
 
     ; Read command line using INT 21h AH=0Ah
     mov byte [in_buf + 0], 124
@@ -179,6 +210,7 @@ execute_command_line:
 execute_command_core:
     pushad
     mov byte [lh_requested], 0
+    mov byte [is_call_cmd], 0
     mov si, cmd_line_buf
 
 .restart_parse:
@@ -219,7 +251,7 @@ execute_command_core:
     jmp .done
 
 .extract_verb:
-    ; Special check: "ECHO." prints blank line!
+    ; Special check: "ECHO.<text>" and "CD.." / "CD\" without space!
     mov di, verb_buf
     mov cx, 63
 .v_lp:
@@ -230,13 +262,22 @@ execute_command_core:
     je .v_end
     cmp al, 9
     je .v_end
-    cmp al, '/'                 ; Handle "MEM/C" or "DIR/W" without space!
+    cmp al, '/'                 ; Handle "MEM/C", "DIR/W", "CD/D" without space!
     je .v_end
     cmp al, '='                 ; Handle "PATH=..." or "PROMPT=..."!
     je .v_eq_end
+    cmp al, '\'
+    jne .v_chk_dot
+    ; Stop at '\' if verb so far is CD/CHDIR/MD/MKDIR/RD/RMDIR (e.g. "CD\DOS")
+    mov byte [di], 0
+    call is_dir_builtin_verb
+    je .v_end
+    mov al, '\'
+    jmp .v_take
+.v_chk_dot:
     cmp al, '.'
     jne .v_take
-    ; If verb so far is ECHO, stop at '.' so ECHO. works!
+    ; If verb so far is ECHO, "ECHO.<text>" prints <text> verbatim!
     mov byte [di], 0
     push si
     mov si, verb_buf
@@ -244,6 +285,12 @@ execute_command_core:
     call streq_ci
     pop si
     je .echo_dot_now
+    ; If verb so far is CD/CHDIR/MD/RD and "[si] == ..", stop at '.' so "CD.." works!
+    cmp byte [si + 1], '.'
+    jne .v_keep_dot
+    call is_dir_builtin_verb
+    je .v_end
+.v_keep_dot:
     mov al, '.'
 .v_take:
     call to_upper
@@ -381,6 +428,7 @@ execute_command_core:
     jmp .done
 
 .do_call:
+    mov byte [is_call_cmd], 1
     mov si, [args_ptr]
     jmp .restart_parse
 
@@ -390,9 +438,37 @@ execute_command_core:
     jmp .restart_parse
 
 .echo_dot_now:
+    inc si                      ; Skip '.' and print remainder verbatim + CRLF
+    call print_asciiz
     call print_crlf
 .done:
     popad
+    ret
+
+is_dir_builtin_verb:
+    push si
+    push bx
+    mov si, verb_buf
+    mov bx, kw_cd
+    call streq_ci
+    je .idb_out
+    mov bx, kw_chdir
+    call streq_ci
+    je .idb_out
+    mov bx, kw_md
+    call streq_ci
+    je .idb_out
+    mov bx, kw_mkdir
+    call streq_ci
+    je .idb_out
+    mov bx, kw_rd
+    call streq_ci
+    je .idb_out
+    mov bx, kw_rmdir
+    call streq_ci
+.idb_out:
+    pop bx
+    pop si
     ret
 
 ; --- Standard MS-DOS '>' and '>>' Output Redirection ---
@@ -511,14 +587,30 @@ cmd_help:
 
 cmd_echo:
     mov si, [args_ptr]
+    cmp byte [si], 0
+    je .show_echo_state
     mov bx, kw_off
     call streq_ci
-    je .done
+    je .set_echo_off
     mov bx, kw_on
     call streq_ci
-    je .done
+    je .set_echo_on
     call print_asciiz
     call print_crlf
+    jmp .done
+.set_echo_off:
+    mov byte [echo_state], 0
+    jmp .done
+.set_echo_on:
+    mov byte [echo_state], 1
+    jmp .done
+.show_echo_state:
+    mov dx, msg_echo_on
+    cmp byte [echo_state], 0
+    jne .pr_es
+    mov dx, msg_echo_off
+.pr_es:
+    call print_dollar
 .done:
     popad
     ret
@@ -598,24 +690,59 @@ cmd_cd:
     ; Print current drive & directory
     mov ah, 0x19
     int 0x21
-    add al, 'A'
-    call putc
-    mov al, ':'
-    call putc
-    mov al, '\'
-    call putc
-    mov si, cwd_buf
-    xor dl, dl
-    mov ah, 0x47
-    int 0x21
-    mov si, cwd_buf
-    call print_asciiz
-    call print_crlf
+    mov dl, al
+    call print_drive_cwd_dl
     popad
     ret
 .do_chdir:
+    ; Support optional "/D" switch ("CD /D D:\GAMES")
+    mov byte [tok2_buf], 0
+    cmp byte [si], '/'
+    jne .cd_tok
+    mov al, [si + 1]
+    call to_upper
+    cmp al, 'D'
+    jne .cd_tok
+    add si, 2
+    call skip_spaces
+    mov byte [tok2_buf], 1
+.cd_tok:
     mov di, tok1_buf
     call get_token
+    cmp byte [tok1_buf], 0
+    je .ok
+    ; "CD X:" (2 chars ending with ':') prints drive X:'s current directory!
+    cmp byte [tok1_buf + 1], ':'
+    jne .cd_exec
+    cmp byte [tok1_buf + 2], 0
+    jne .cd_chk_sw_drv
+    cmp byte [tok2_buf], 1
+    je .cd_only_drv
+    mov al, [tok1_buf]
+    call to_upper
+    sub al, 'A'
+    mov dl, al
+    call print_drive_cwd_dl
+    popad
+    ret
+.cd_only_drv:
+    mov al, [tok1_buf]
+    call to_upper
+    sub al, 'A'
+    mov dl, al
+    mov ah, 0x0E
+    int 0x21
+    jmp .ok
+.cd_chk_sw_drv:
+    cmp byte [tok2_buf], 1
+    jne .cd_exec
+    mov al, [tok1_buf]
+    call to_upper
+    sub al, 'A'
+    mov dl, al
+    mov ah, 0x0E
+    int 0x21
+.cd_exec:
     mov dx, tok1_buf
     mov ah, 0x3B
     int 0x21
@@ -626,14 +753,48 @@ cmd_cd:
     popad
     ret
 
+print_drive_cwd_dl:
+    ; DL = 0-based drive index (0=A:, 2=C:)
+    push ax
+    push dx
+    push si
+    mov si, cwd_buf
+    inc dl
+    mov ah, 0x47
+    int 0x21
+    jc .inv
+    dec dl
+    mov al, dl
+    add al, 'A'
+    call putc
+    mov al, ':'
+    call putc
+    mov al, '\'
+    call putc
+    mov si, cwd_buf
+    call print_asciiz
+    call print_crlf
+    jmp .out
+.inv:
+    mov dx, msg_inv_drv
+    call print_dollar
+.out:
+    pop si
+    pop dx
+    pop ax
+    ret
+
 cmd_md:
     mov si, [args_ptr]
     mov di, tok1_buf
     call get_token
+    cmp byte [tok1_buf], 0
+    je .err
     mov dx, tok1_buf
     mov ah, 0x39
     int 0x21
     jnc .ok
+.err:
     mov dx, msg_err_op
     call print_dollar
 .ok:
@@ -644,10 +805,13 @@ cmd_rd:
     mov si, [args_ptr]
     mov di, tok1_buf
     call get_token
+    cmp byte [tok1_buf], 0
+    je .err
     mov dx, tok1_buf
     mov ah, 0x3A
     int 0x21
     jnc .ok
+.err:
     mov dx, msg_err_op
     call print_dollar
 .ok:
@@ -658,10 +822,76 @@ cmd_del:
     mov si, [args_ptr]
     mov di, tok1_buf
     call get_token
+    cmp byte [tok1_buf], 0
+    je near .fnf
+    mov si, tok1_buf
+    call find_basename_and_wild
+    test cl, cl
+    jnz .del_do_wild
     mov dx, tok1_buf
     mov ah, 0x41
     int 0x21
     jnc .ok
+    jmp .fnf
+
+.del_do_wild:
+    ; Prompt on exact "*.*" only when interactive (not inside batch file)
+    cmp byte [batch_active], 0
+    jne .del_enum
+    cmp dword [bx], 0x002A2E2A  ; "*.*", 0
+    jne .del_enum
+    mov dx, msg_del_sure
+    call print_dollar
+    mov ah, 0x01
+    int 0x21
+    push ax
+    call print_crlf
+    pop ax
+    call to_upper
+    cmp al, 'Y'
+    jne .ok
+
+.del_enum:
+    mov dx, shell_dta
+    mov ah, 0x1A
+    int 0x21
+    mov dx, tok1_buf
+    xor cx, cx                  ; Normal/archive files only (not dirs or R/O)
+    mov ah, 0x4E
+    int 0x21
+    jc .fnf
+    xor bp, bp                  ; Deleted count
+.del_wlp:
+    test byte [shell_dta + 21], (ATTR_DIRECTORY | ATTR_VOLUME_ID | ATTR_READONLY)
+    jnz .del_wnx
+    ; Copy prefix [tok1_buf .. bx) + shell_dta name into resolved_path
+    mov si, tok1_buf
+    mov di, resolved_path
+.del_pre:
+    cmp si, bx
+    jae .del_app
+    lodsb
+    stosb
+    jmp .del_pre
+.del_app:
+    mov si, shell_dta + 30
+.del_nm:
+    lodsb
+    stosb
+    test al, al
+    jnz .del_nm
+    mov dx, resolved_path
+    mov ah, 0x41
+    int 0x21
+    jc .del_wnx
+    inc bp
+.del_wnx:
+    mov ah, 0x4F
+    int 0x21
+    jnc .del_wlp
+    test bp, bp
+    jnz .ok
+.fnf:
     mov dx, msg_fnf
     call print_dollar
 .ok:
@@ -674,11 +904,43 @@ cmd_ren:
     call get_token
     mov di, tok2_buf
     call get_token
+    cmp byte [tok1_buf], 0
+    je .err
+    cmp byte [tok2_buf], 0
+    je .err
+    ; If tok2_buf has no path prefix while tok1_buf has one, inherit tok1_buf's directory
+    mov si, tok2_buf
+    call find_basename_and_wild
+    cmp bx, tok2_buf
+    jne .ren_call
+    mov si, tok1_buf
+    call find_basename_and_wild
+    mov si, tok1_buf
+    mov di, resolved_path
+.ren_cp1:
+    cmp si, bx
+    jae .ren_cp2
+    lodsb
+    stosb
+    jmp .ren_cp1
+.ren_cp2:
+    mov si, tok2_buf
+.ren_cp2_lp:
+    lodsb
+    stosb
+    test al, al
+    jnz .ren_cp2_lp
+    mov dx, tok1_buf
+    mov di, resolved_path
+    jmp .ren_int
+.ren_call:
     mov dx, tok1_buf
     mov di, tok2_buf
+.ren_int:
     mov ah, 0x56
     int 0x21
     jnc .ok
+.err:
     mov dx, msg_err_op
     call print_dollar
 .ok:
@@ -689,6 +951,8 @@ cmd_type:
     mov si, [args_ptr]
     mov di, tok1_buf
     call get_token
+    cmp byte [tok1_buf], 0
+    je .err
     mov dx, tok1_buf
     mov ax, 0x3D00
     int 0x21
@@ -696,7 +960,7 @@ cmd_type:
     mov bx, ax
 .rd_lp:
     mov dx, copy_buf
-    mov cx, 512
+    mov cx, COPY_BUF_SZ
     mov ah, 0x3F
     int 0x21
     jc .cls
@@ -714,13 +978,44 @@ cmd_type:
 .cls:
     mov ah, 0x3E
     int 0x21
-    call print_crlf
     popad
     ret
 .err:
     mov dx, msg_fnf
     call print_dollar
     popad
+    ret
+
+; Returns BX = pointer past last '\', '/', or ':' in DS:SI, CL = 1 if '*' or '?' in basename
+find_basename_and_wild:
+    push ax
+    push si
+    mov bx, si
+    xor cl, cl
+.lp:
+    lodsb
+    test al, al
+    jz .done
+    cmp al, '\'
+    je .sep
+    cmp al, '/'
+    je .sep
+    cmp al, ':'
+    je .sep
+    cmp al, '*'
+    je .wild
+    cmp al, '?'
+    jne .lp
+.wild:
+    mov cl, 1
+    jmp .lp
+.sep:
+    mov bx, si
+    xor cl, cl
+    jmp .lp
+.done:
+    pop si
+    pop ax
     ret
 
 cmd_copy:
@@ -732,59 +1027,132 @@ cmd_copy:
     mov di, tok2_buf
     call get_token
 
-    ; Locate source basename in tok1_buf (after last '\', '/', or ':') -> BX
     mov si, tok1_buf
-    mov bx, si
-.find_base:
+    call find_basename_and_wild
+    test cl, cl
+    jnz near .copy_wildcard
+
+    mov si, tok1_buf
+    mov di, resolved_path
+    call copy_build_dst_for_file
+    mov si, tok1_buf
+    mov di, resolved_path
+    call copy_single_pair
+    jc .err
+    mov dx, msg_copied
+    call print_dollar
+    popad
+    ret
+
+.copy_wildcard:
+    mov dx, shell_dta
+    mov ah, 0x1A
+    int 0x21
+    mov dx, tok1_buf
+    xor cx, cx
+    mov ah, 0x4E
+    int 0x21
+    jc .fnf_err
+    xor bp, bp                  ; Count of copied files
+.cw_lp:
+    test byte [shell_dta + 21], (ATTR_DIRECTORY | ATTR_VOLUME_ID)
+    jnz .cw_nx
+    ; Build concrete source path in verb_buf = [tok1_buf..bx) + shell_dta.name
+    mov si, tok1_buf
+    mov di, verb_buf
+.cw_pre:
+    cmp si, bx
+    jae .cw_nm
     lodsb
-    test al, al
-    jz .got_base
-    cmp al, '\'
-    je .set_base
-    cmp al, '/'
-    je .set_base
-    cmp al, ':'
-    jne .find_base
-.set_base:
-    mov bx, si
-    jmp .find_base
-.got_base:
-    ; Case 1: Omitted destination ("COPY D:\MENU\UNZIP.EXE") -> copy to CWD\basename
-    cmp byte [tok2_buf], 0
-    jne .chk_dst_dir
-    mov si, bx
-    mov di, tok2_buf
-.cp_base_only:
+    stosb
+    jmp .cw_pre
+.cw_nm:
+    mov si, shell_dta + 30
+.cw_nmlp:
     lodsb
     stosb
     test al, al
-    jnz .cp_base_only
-    jmp .open_src
+    jnz .cw_nmlp
 
-.chk_dst_dir:
-    mov di, tok2_buf
-.find_d2_end:
-    cmp byte [di], 0
-    je .at_d2_end
-    inc di
-    jmp .find_d2_end
-.at_d2_end:
-    ; Case 2: Trailing '\', '/', or ':' ("C:\DOS\", "C:") -> append basename
+    push bx
+    mov si, verb_buf
+    mov di, resolved_path
+    call copy_build_dst_for_file
+    mov si, verb_buf
+    mov di, resolved_path
+    call copy_single_pair
+    pop bx
+    jc .err
+    inc bp
+    mov dx, shell_dta
+    mov ah, 0x1A
+    int 0x21
+.cw_nx:
+    mov ah, 0x4F
+    int 0x21
+    jnc .cw_lp
+    test bp, bp
+    jz .fnf_err
+    movzx eax, bp
+    mov cx, 9
+    call print_u32_width
+    mov dx, msg_copied_n
+    call print_dollar
+    popad
+    ret
+
+.fnf_err:
+    mov dx, msg_fnf
+    call print_dollar
+    popad
+    ret
+.err:
+    mov dx, msg_err_op
+    call print_dollar
+    popad
+    ret
+
+; Builds concrete destination path in ES:DI for concrete source path DS:SI using tok2_buf
+copy_build_dst_for_file:
+    push ax
+    push bx
+    push cx
+    push dx
+    push si
+    push di
+    call find_basename_and_wild
+    cmp byte [tok2_buf], 0
+    jne .has_d2
+    mov si, bx
+.cp0:
+    lodsb
+    stosb
+    test al, al
+    jnz .cp0
+    jmp .out
+.has_d2:
+    mov si, tok2_buf
+.cpd2:
+    lodsb
+    test al, al
+    jz .d2_end
+    stosb
+    jmp .cpd2
+.d2_end:
     mov al, [di - 1]
     cmp al, '\'
-    je .append_base
+    je .app_b
     cmp al, '/'
-    je .append_base
+    je .app_b
     cmp al, ':'
-    je .append_base
-    ; Case 3: "." / ".." or existing directory ("C:\DOS") -> append '\' + basename
+    je .app_b
     cmp word [tok2_buf], 0x002E
-    je .append_slash_base
+    je .app_sb
     cmp word [tok2_buf], 0x2E2E
-    jne .probe_dir
+    jne .pr_d
     cmp byte [tok2_buf + 2], 0
-    je .append_slash_base
-.probe_dir:
+    je .app_sb
+.pr_d:
     push bx
     push di
     mov dx, tok2_buf
@@ -792,41 +1160,61 @@ cmd_copy:
     int 0x21
     pop di
     pop bx
-    jc .open_src
+    jc .done_nul
     test cx, ATTR_DIRECTORY
-    jz .open_src
-.append_slash_base:
+    jz .done_nul
+.app_sb:
     mov byte [di], '\'
     inc di
-.append_base:
+.app_b:
     mov si, bx
-.cp_ab:
+.cpb:
     lodsb
     stosb
     test al, al
-    jnz .cp_ab
+    jnz .cpb
+    jmp .out
+.done_nul:
+    mov byte [di], 0
+.out:
+    pop di
+    pop si
+    pop dx
+    pop cx
+    pop bx
+    pop ax
+    ret
 
-.open_src:
-    mov dx, tok1_buf
+; Copies single file DS:SI -> DS:DI safely (checks self-copy, write errors & timestamp)
+copy_single_pair:
+    pushad
+    mov bp, di                  ; BP = destination path
+    mov [cp_src_ptr], si
+
+    ; Refuse self-copy so AH=3Ch never truncates the source file!
+    call paths_refer_same_file
+    jc near .fail
+
+    mov dx, [cp_src_ptr]
     mov ax, 0x3D00
     int 0x21
-    jc near .err
+    jc near .fail
     mov [cp_src_h], ax
 
-    mov dx, tok2_buf
+    mov dx, bp
     xor cx, cx
     mov ah, 0x3C
     int 0x21
-    jc .err_cls_src
+    jc .fail_cls_src
     mov [cp_dst_h], ax
 
 .cp_lp:
     mov bx, [cp_src_h]
     mov dx, copy_buf
-    mov cx, 512
+    mov cx, COPY_BUF_SZ
     mov ah, 0x3F
     int 0x21
-    jc .done_cp
+    jc .fail_unlink_dst
     test ax, ax
     jz .done_cp
     mov cx, ax
@@ -834,27 +1222,227 @@ cmd_copy:
     mov dx, copy_buf
     mov ah, 0x40
     int 0x21
+    jc .fail_unlink_dst
+    cmp ax, cx
+    jne .fail_unlink_dst
     jmp .cp_lp
 
 .done_cp:
+    ; Preserve source modification timestamp on destination handle
+    mov bx, [cp_src_h]
+    mov ax, 0x5700
+    int 0x21
+    jc .cls_both
+    mov bx, [cp_dst_h]
+    mov ax, 0x5701
+    int 0x21
+.cls_both:
     mov bx, [cp_dst_h]
     mov ah, 0x3E
     int 0x21
     mov bx, [cp_src_h]
     mov ah, 0x3E
     int 0x21
-    mov dx, msg_copied
-    call print_dollar
     popad
+    clc
     ret
-.err_cls_src:
+
+.fail_unlink_dst:
+    mov bx, [cp_dst_h]
+    mov ah, 0x3E
+    int 0x21
+    mov dx, bp
+    mov ah, 0x41
+    int 0x21
+.fail_cls_src:
     mov bx, [cp_src_h]
     mov ah, 0x3E
     int 0x21
-.err:
-    mov dx, msg_err_op
-    call print_dollar
+.fail:
     popad
+    stc
+    ret
+
+; Canonicalizes DS:SI and DS:DI into copy_buf[0..127] and copy_buf[128..255]; CF=1 if identical
+paths_refer_same_file:
+    push ax
+    push bx
+    push cx
+    push dx
+    push si
+    push di
+    mov bx, di
+    mov di, copy_buf
+    call canonicalize_path
+    mov si, bx
+    mov di, copy_buf + 96
+    call canonicalize_path
+    mov si, copy_buf
+    mov di, copy_buf + 96
+.cmp_c:
+    mov al, [si]
+    cmp al, [di]
+    jne .diff
+    test al, al
+    jz .same
+    inc si
+    inc di
+    jmp .cmp_c
+.same:
+    stc
+    jmp .out
+.diff:
+    clc
+.out:
+    pop di
+    pop si
+    pop dx
+    pop cx
+    pop bx
+    pop ax
+    ret
+
+; Canonicalizes DOS path DS:SI into ES:DI (max 92 B) as "D:\DIR\FILE" (collapsing . and ..)
+canonicalize_path:
+    push ax
+    push bx
+    push cx
+    push dx
+    push si
+    push di
+    mov bp, di                  ; BP = start of output buffer
+    cmp byte [si + 1], ':'
+    jne .def_d
+    mov al, [si]
+    call to_upper
+    add si, 2
+    jmp .got_d
+.def_d:
+    push si
+    mov ah, 0x19
+    int 0x21
+    pop si
+    add al, 'A'
+.got_d:
+    mov [di], al
+    mov word [di + 1], ':\'
+    add di, 3
+    cmp byte [si], '\'
+    je .abs_p
+    cmp byte [si], '/'
+    je .abs_p
+    ; Prepend drive's CWD
+    push si
+    push di
+    mov dl, [bp]
+    sub dl, 'A' - 1
+    mov si, copy_buf + 192
+    mov byte [si], 0
+    mov ah, 0x47
+    int 0x21
+    pop di
+    mov si, copy_buf + 192
+    cmp byte [si], 0
+    je .cwd_done
+.cp_cwd:
+    lodsb
+    test al, al
+    jz .cwd_sl
+    call to_upper
+    stosb
+    jmp .cp_cwd
+.cwd_sl:
+    mov al, '\'
+    stosb
+.cwd_done:
+    pop si
+    jmp .seg_lp
+.abs_p:
+    inc si
+.seg_lp:
+    cmp byte [si], '\'
+    je .sk_sl
+    cmp byte [si], '/'
+    jne .chk_end
+.sk_sl:
+    inc si
+    jmp .seg_lp
+.chk_end:
+    cmp byte [si], 0
+    je .fin
+    ; Check "." or ".." component
+    cmp byte [si], '.'
+    jne .copy_comp
+    mov al, [si + 1]
+    cmp al, 0
+    je .fin
+    cmp al, '\'
+    je .dot1
+    cmp al, '/'
+    je .dot1
+    cmp al, '.'
+    jne .copy_comp
+    mov al, [si + 2]
+    cmp al, 0
+    je .dot2
+    cmp al, '\'
+    je .dot2
+    cmp al, '/'
+    jne .copy_comp
+.dot2:
+    add si, 2
+    ; Pop one parent component back to previous '\' (never before bp+3)
+    lea bx, [bp + 3]
+    cmp di, bx
+    jbe .seg_lp
+    dec di
+.bk_lp:
+    cmp di, bx
+    jbe .seg_lp
+    cmp byte [di - 1], '\'
+    je .seg_lp
+    dec di
+    jmp .bk_lp
+.dot1:
+    inc si
+    jmp .seg_lp
+.copy_comp:
+    mov cx, bp
+    add cx, 90
+.cc_lp:
+    lodsb
+    test al, al
+    jz .fin_no_sl
+    cmp al, '\'
+    je .comp_sl
+    cmp al, '/'
+    je .comp_sl
+    cmp di, cx
+    jae .cc_lp
+    call to_upper
+    stosb
+    jmp .cc_lp
+.comp_sl:
+    cmp di, cx
+    jae .seg_lp
+    mov al, '\'
+    stosb
+    jmp .seg_lp
+.fin:
+    lea bx, [bp + 3]
+    cmp di, bx
+    jbe .fin_no_sl
+    cmp byte [di - 1], '\'
+    jne .fin_no_sl
+    dec di
+.fin_no_sl:
+    mov byte [di], 0
+    pop di
+    pop si
+    pop dx
+    pop cx
+    pop bx
+    pop ax
     ret
 
 ; --- SET, PATH, and PROMPT ---
@@ -877,10 +1465,36 @@ cmd_path:
     mov si, [args_ptr]
     cmp byte [si], 0
     jne .set_p
+    ; Display current PATH=... from environment (or "No Path") without deleting it!
     mov si, kw_path_eq
-    mov [args_ptr], si
-    jmp cmd_set_show_only
+    call find_env_var_es_di
+    jc .no_path
+    mov dx, msg_path_pfx
+    call print_dollar
+.p_val:
+    mov al, [es:di]
+    inc di
+    test al, al
+    jz .p_nl
+    call putc
+    jmp .p_val
+.p_nl:
+    call print_crlf
+    push cs
+    pop es
+    popad
+    ret
+.no_path:
+    mov dx, msg_no_path
+    call print_dollar
+    popad
+    ret
 .set_p:
+    ; "PATH ;" clears PATH
+    cmp word [si], 0x003B       ; ";", 0
+    jne .build_p
+    inc si
+.build_p:
     mov di, tok1_buf
     mov ax, 'PA'
     stosw
@@ -888,15 +1502,154 @@ cmd_path:
     stosw
     mov al, '='
     stosb
+    mov cx, 72
 .cp_p:
     lodsb
     stosb
     test al, al
-    jnz .cp_p
+    jz .do_set_p
+    loop .cp_p
+    mov byte [di], 0
+.do_set_p:
     mov word [args_ptr], tok1_buf
     jmp cmd_set
 
-cmd_set_show_only:
+; Finds variable prefix DS:SI ("PATH=" or "PROMPT=") in [0x002C].
+; If found: CF=0 with ES pushed on caller stack? No: returns CF=0, ES:DI -> value (caller pops ES), or CF=1 (ES restored)
+find_env_var_es_di:
+    push ax
+    push bx
+    push si
+    mov ax, [0x002C]
+    test ax, ax
+    jz .nf_no_es
+    mov es, ax
+    xor di, di
+.ev_lp:
+    cmp byte [es:di], 0
+    je .nf
+    mov bx, si
+    push di
+.ev_cmp:
+    mov al, [bx]
+    test al, al
+    jz .ev_hit
+    mov ah, [es:di]
+    push ax
+    mov al, ah
+    call to_upper
+    mov ah, al
+    pop cx
+    cmp cl, ah
+    jne .ev_nx
+    inc bx
+    inc di
+    jmp .ev_cmp
+.ev_hit:
+    add sp, 2
+    pop si
+    pop bx
+    pop ax
+    clc
+    ret
+.ev_nx:
+    pop di
+.ev_sk:
+    inc di
+    cmp byte [es:di - 1], 0
+    jne .ev_sk
+    jmp .ev_lp
+.nf:
+    push cs
+    pop es
+.nf_no_es:
+    pop si
+    pop bx
+    pop ax
+    stc
+    ret
+
+print_prompt_str:
+    pushad
+    push es
+    mov si, kw_prompt_eq
+    call find_env_var_es_di
+    jc .default_prompt
+.pr_lp:
+    mov al, [es:di]
+    inc di
+    test al, al
+    jz .done
+    cmp al, '$'
+    jne .lit
+    mov al, [es:di]
+    test al, al
+    jz .done
+    inc di
+    call to_upper
+    cmp al, 'P'
+    je .do_p
+    cmp al, 'G'
+    je .do_g
+    cmp al, 'L'
+    je .do_l
+    cmp al, 'B'
+    je .do_b
+    cmp al, 'N'
+    je .do_n
+    cmp al, '$'
+    je .lit
+    cmp al, '_'
+    je .do_nl
+    jmp .pr_lp
+.do_p:
+    call .print_cur_drv_cwd
+    jmp .pr_lp
+.do_g:
+    mov al, '>'
+    jmp .lit
+.do_l:
+    mov al, '<'
+    jmp .lit
+.do_b:
+    mov al, '|'
+    jmp .lit
+.do_n:
+    mov ah, 0x19
+    int 0x21
+    add al, 'A'
+    jmp .lit
+.do_nl:
+    call print_crlf
+    jmp .pr_lp
+.lit:
+    call putc
+    jmp .pr_lp
+.default_prompt:
+    call .print_cur_drv_cwd
+    mov al, '>'
+    call putc
+.done:
+    pop es
+    popad
+    ret
+.print_cur_drv_cwd:
+    mov ah, 0x19
+    int 0x21
+    add al, 'A'
+    call putc
+    mov al, ':'
+    call putc
+    mov al, '\'
+    call putc
+    mov si, cwd_buf
+    xor dl, dl
+    mov ah, 0x47
+    int 0x21
+    mov si, cwd_buf
+    call print_asciiz
+    ret
+
 cmd_set:
     mov si, [args_ptr]
     cmp byte [si], 0
@@ -987,6 +1740,9 @@ update_env_seg:
     inc di
     cmp byte [es:di - 1], 0
     jne .sk_old
+    ; If [es:di] == 0, matched entry was the last variable in the environment block!
+    cmp byte [es:di], 0
+    je .was_last
 .sh_dn:
     mov al, [es:di]
     mov [es:bx], al
@@ -996,6 +1752,7 @@ update_env_seg:
     jnz .sh_dn
     cmp byte [es:di], 0
     jne .sh_dn
+.was_last:
     mov byte [es:bx], 0
     mov di, bx
     jmp .append
@@ -1016,8 +1773,21 @@ update_env_seg:
     add bx, cx
     cmp byte [bx], 0
     je .out
-    cmp di, 450
-    jae .out
+    ; Ensure di + strlen(si) + 2 <= 512 bytes (32-paragraph env block)
+    mov bx, si
+    xor dx, dx
+.m_kv:
+    cmp byte [bx], 0
+    je .chk_kv_fit
+    inc bx
+    inc dx
+    jmp .m_kv
+.chk_kv_fit:
+    mov ax, di
+    add ax, dx
+    add ax, 2
+    cmp ax, 512
+    ja .out
 .cp_kv:
     mov al, [si]
     cmp al, '='
@@ -1036,15 +1806,63 @@ update_env_seg:
 .ret:
     ret
 
-; --- DIR Command ---
+; --- DIR Command (supports /W wide 5-column & /P paged output) ---
 cmd_dir:
     mov dx, shell_dta
     mov ah, 0x1A
     int 0x21
 
+    mov byte [dir_wide], 0
+    mov byte [dir_paged], 0
+    mov byte [tok1_buf], 0
     mov si, [args_ptr]
+.dir_arg_lp:
+    call skip_spaces
+    mov al, [si]
+    test al, al
+    jz .dir_args_done
+    cmp al, '/'
+    je .dir_sw
+    cmp byte [tok1_buf], 0
+    jne .dir_skip_extra
     mov di, tok1_buf
-    call get_token
+    mov cx, 68
+.dir_cp_p:
+    mov al, [si]
+    test al, al
+    jz .dir_p_end
+    cmp al, ' '
+    je .dir_p_end
+    cmp al, 9
+    je .dir_p_end
+    cmp al, '/'
+    je .dir_p_end
+    stosb
+    inc si
+    loop .dir_cp_p
+.dir_p_end:
+    mov byte [di], 0
+    jmp .dir_arg_lp
+.dir_skip_extra:
+    inc si
+    jmp .dir_arg_lp
+.dir_sw:
+    inc si
+    mov al, [si]
+    test al, al
+    jz .dir_args_done
+    inc si
+    call to_upper
+    cmp al, 'W'
+    jne .dir_chk_p
+    mov byte [dir_wide], 1
+    jmp .dir_arg_lp
+.dir_chk_p:
+    cmp al, 'P'
+    jne .dir_arg_lp
+    mov byte [dir_paged], 1
+    jmp .dir_arg_lp
+.dir_args_done:
 
     ; Determine target drive for DIR header & free space
     cmp byte [tok1_buf], 0
@@ -1062,7 +1880,6 @@ cmd_dir:
     mov [dir_drv_idx], al
     add al, 'A'
     mov [msg_dir_drv1], al
-    mov [msg_dir_drv2], al
 
     ; Verify target drive is mounted via AH=36h
     mov dl, [dir_drv_idx]
@@ -1070,13 +1887,67 @@ cmd_dir:
     mov ah, 0x36
     int 0x21
     cmp ax, 0xFFFF
-    jne .dir_hdr_print
+    jne .dir_prep_spec
     mov dx, msg_inv_drv
     call print_dollar
     popad
     ret
 
-.dir_hdr_print:
+.dir_prep_spec:
+    cmp byte [tok1_buf], 0
+    jne .check_spec
+    mov dword [tok1_buf], '*.*'
+    jmp .build_hdr_dir
+
+.check_spec:
+    cmp byte [tok1_buf + 1], ':'
+    jne .check_dir_attr
+    cmp byte [tok1_buf + 2], 0
+    jne .check_dir_attr
+    mov dword [tok1_buf + 2], '*.*'
+    jmp .build_hdr_dir
+
+.check_dir_attr:
+    mov di, tok1_buf
+.f_nul0:
+    cmp byte [di], 0
+    je .chk_trail_sl
+    inc di
+    jmp .f_nul0
+.chk_trail_sl:
+    cmp byte [di - 1], '\'
+    je .no_sl
+    cmp byte [di - 1], '/'
+    je .no_sl
+    mov dx, tok1_buf
+    mov ax, 0x4300
+    int 0x21
+    jc .build_hdr_dir
+    test cx, ATTR_DIRECTORY
+    jz .build_hdr_dir
+    mov byte [di], '\'
+    inc di
+.no_sl:
+    mov dword [di], '*.*'
+
+.build_hdr_dir:
+    ; Compute canonical directory of tok1_buf into cwd_buf for "Directory of ..."
+    mov si, tok1_buf
+    call find_basename_and_wild
+    mov si, tok1_buf
+    mov di, tok2_buf
+.cp_dpfx:
+    cmp si, bx
+    jae .dpfx_end
+    lodsb
+    stosb
+    jmp .cp_dpfx
+.dpfx_end:
+    mov byte [di], 0
+    mov si, tok2_buf
+    mov di, cwd_buf
+    call canonicalize_path
+
     ; Query real Volume Label via FINDFIRST(ATTR_VOLUME_ID) on "<drv>:\*.*"
     mov al, [dir_drv_idx]
     add al, 'A'
@@ -1100,63 +1971,27 @@ cmd_dir:
     mov dx, msg_dir_hdr2
     call print_dollar
     mov si, cwd_buf
-    mov dl, [dir_drv_idx]
-    inc dl
-    mov ah, 0x47
-    int 0x21
-    mov si, cwd_buf
     call print_asciiz
     call print_crlf
     call print_crlf
 
-    cmp byte [tok1_buf], 0
-    jne .check_spec
-    mov dword [tok1_buf], '*.*'
-    jmp .do_find
-
-.check_spec:
-    ; Check if tok1_buf is just "A:" -> expand to "A:*.*"
-    cmp byte [tok1_buf + 1], ':'
-    jne .check_dir_attr
-    cmp byte [tok1_buf + 2], 0
-    jne .check_dir_attr
-    mov dword [tok1_buf + 2], '*.*'
-    jmp .do_find
-
-.check_dir_attr:
-    ; Check if tok1_buf is a directory; if so append "\*.*"
-    mov dx, tok1_buf
-    mov ax, 0x4300
-    int 0x21
-    jc .do_find
-    test cx, ATTR_DIRECTORY
-    jz .do_find
-    mov di, tok1_buf
-.f_nul:
-    cmp byte [di], 0
-    je .app_wc
-    inc di
-    jmp .f_nul
-.app_wc:
-    cmp byte [di - 1], '\'
-    je .no_sl
-    mov byte [di], '\'
-    inc di
-.no_sl:
-    mov dword [di], '*.*'
-
 .do_find:
     mov word [dir_files_cnt], 0
     mov dword [dir_bytes_sum], 0
+    mov byte [dir_col_idx], 0
+    mov byte [dir_line_cnt], 4
 
     mov dx, tok1_buf
     mov cx, ATTR_DIRECTORY
     mov ah, 0x4E
     int 0x21
-    jc .no_files
+    jc near .no_files
 
 .dir_next:
-    ; Print 8.3 name padded to 14 columns
+    cmp byte [dir_wide], 1
+    je .dir_wide_item
+
+    ; Standard single-column entry
     mov si, shell_dta + 0x1E
     xor cx, cx
 .p_nm:
@@ -1190,9 +2025,67 @@ cmd_dir:
 
 .print_eol:
     call print_crlf
+    call .dir_inc_line_pause
+    jmp .dir_step
+
+.dir_wide_item:
+    xor cx, cx
+    test byte [shell_dta + 0x15], ATTR_DIRECTORY
+    jz .w_file
+    mov al, '['
+    call putc
+    inc cx
+    mov si, shell_dta + 0x1E
+.w_dnm:
+    lodsb
+    test al, al
+    jz .w_dcl
+    call putc
+    inc cx
+    jmp .w_dnm
+.w_dcl:
+    mov al, ']'
+    call putc
+    inc cx
+    jmp .w_pad
+.w_file:
+    inc word [dir_files_cnt]
+    mov eax, [shell_dta + 0x1A]
+    add [dir_bytes_sum], eax
+    mov si, shell_dta + 0x1E
+.w_fnm:
+    lodsb
+    test al, al
+    jz .w_pad
+    call putc
+    inc cx
+    jmp .w_fnm
+.w_pad:
+    inc byte [dir_col_idx]
+    cmp byte [dir_col_idx], 5
+    jae .w_eol
+.w_sp:
+    cmp cx, 16
+    jae .dir_step
+    mov al, ' '
+    call putc
+    inc cx
+    jmp .w_sp
+.w_eol:
+    mov byte [dir_col_idx], 0
+    call print_crlf
+    call .dir_inc_line_pause
+
+.dir_step:
     mov ah, 0x4F
     int 0x21
     jnc .dir_next
+
+    cmp byte [dir_col_idx], 0
+    je .dir_footer
+    call print_crlf
+
+.dir_footer:
 
     ; Summary footer + Free disk space
     mov dx, msg_sp6
@@ -1230,6 +2123,21 @@ cmd_dir:
     mov dx, msg_fnf
     call print_dollar
     popad
+    ret
+
+.dir_inc_line_pause:
+    cmp byte [dir_paged], 1
+    jne .dlp_ret
+    inc byte [dir_line_cnt]
+    cmp byte [dir_line_cnt], 23
+    jb .dlp_ret
+    mov byte [dir_line_cnt], 0
+    mov dx, msg_pause
+    call print_dollar
+    mov ah, 0x07
+    int 0x21
+    call print_crlf
+.dlp_ret:
     ret
 
 ; =============================================================================
@@ -1426,15 +2334,12 @@ cmd_mem:
     mov dx, msg_row_xms
     call print_dollar
     mov eax, edi
-    shl eax, 10
-    call print_kb_col
+    call print_kb_val
     mov eax, edi
     sub eax, esi
-    shl eax, 10
-    call print_kb_col
+    call print_kb_val
     mov eax, esi
-    shl eax, 10
-    call print_kb_col
+    call print_kb_val
     call print_crlf
 
     ; 4. Expanded (EMS 4.0) row if active
@@ -1566,6 +2471,8 @@ print_kb_col:
     ; EAX = bytes -> prints rounded KB in 10-char column + "K"
     add eax, 512
     shr eax, 10
+print_kb_val:
+    ; EAX = KB -> prints KB directly without 32-bit byte overflow
     mov cx, 10
     call print_u32_width
     mov al, 'K'
@@ -1599,7 +2506,81 @@ launch_external:
     mov byte [di], 0x0D
     mov [child_tail], cl
 
-    ; Try resolving verb_buf across search directories ("", "\DOS\", "\GAMES\", "\")
+    ; 1. Always check current directory / explicit path first ("")
+    mov si, dir_cur
+    call try_resolve_in_dir
+    jnc .found_target
+
+    ; 2. Search %PATH% from environment [0x002C] if set
+    mov si, kw_path_eq
+    call find_env_var_es_di
+    jc .fallback_dirs
+.path_seg_lp:
+    cmp byte [es:di], 0
+    je .path_miss
+    cmp byte [es:di], ';'
+    jne .copy_pseg
+    inc di
+    jmp .path_seg_lp
+.copy_pseg:
+    mov bx, tok2_buf
+    mov cx, 68
+.cp_ps:
+    mov al, [es:di]
+    test al, al
+    jz .ps_end
+    cmp al, ';'
+    je .ps_semi
+    inc di
+    mov [bx], al
+    inc bx
+    loop .cp_ps
+    jmp .sk_ps_rest
+.sk_ps_rest:
+    mov al, [es:di]
+    test al, al
+    jz .ps_end
+    inc di
+    cmp al, ';'
+    jne .sk_ps_rest
+    jmp .ps_end
+.ps_semi:
+    inc di
+.ps_end:
+    cmp bx, tok2_buf
+    je .path_seg_lp
+    mov al, [bx - 1]
+    cmp al, '\'
+    je .ps_nul
+    cmp al, '/'
+    je .ps_nul
+    cmp al, ':'
+    je .ps_nul
+    mov byte [bx], '\'
+    inc bx
+.ps_nul:
+    mov byte [bx], 0
+    push es
+    push di
+    push cs
+    pop es
+    mov si, tok2_buf
+    call try_resolve_in_dir
+    pop di
+    pop es
+    jnc .found_from_path
+    jmp .path_seg_lp
+.found_from_path:
+    push cs
+    pop es
+    jmp .found_target
+.path_miss:
+    push cs
+    pop es
+    jmp .bad_cmd
+
+.fallback_dirs:
+    ; Fallback when %PATH% is unset
     mov bx, search_dirs
 .dir_lp:
     mov si, [bx]
@@ -1611,9 +2592,17 @@ launch_external:
     jmp .dir_lp
 
 .found_target:
-    ; Check if resolved file ends in ".BAT" -> run batch interpreter!
+    ; Check if resolved file ends in ".BAT" -> run or chain batch interpreter!
     cmp byte [resolved_is_bat], 1
     jne .exec_binary
+    cmp byte [batch_active], 0
+    je .nest_bat
+    cmp byte [is_call_cmd], 1
+    je .nest_bat
+    ; Batch chaining without CALL: resolved_path is ready for tail-open!
+    mov byte [batch_chain_flag], 1
+    ret
+.nest_bat:
     mov si, resolved_path
     call run_batch_file
     ret
@@ -1673,7 +2662,7 @@ launch_external:
 
 ; Checks if verb_buf (with its own extension, or +.COM, +.EXE, +.BAT) exists in prefix CS:SI
 try_resolve_in_dir:
-    ; If verb_buf already contains '\' or ':', only test when prefix is empty!
+    ; If verb_buf already contains '\', '/', or ':', only test when prefix is empty!
     cmp byte [si], 0
     je .build_base
     mov di, verb_buf
@@ -1682,6 +2671,8 @@ try_resolve_in_dir:
     test al, al
     jz .build_base
     cmp al, '\'
+    je .skip_prefix
+    cmp al, '/'
     je .skip_prefix
     cmp al, ':'
     je .skip_prefix
@@ -1692,9 +2683,9 @@ try_resolve_in_dir:
     ret
 
 .build_base:
-    ; Copy prefix SI + verb_buf into resolved_path, check if verb has '.'
+    ; Copy prefix SI + verb_buf into resolved_path, check if final basename has '.'
     mov di, resolved_path
-    xor dl, dl                  ; DL = 1 if '.' seen in verb
+    xor dl, dl                  ; DL = 1 if '.' seen in basename after last separator
 .cp_pre:
     lodsb
     test al, al
@@ -1708,8 +2699,18 @@ try_resolve_in_dir:
     test al, al
     jz .base_ready
     cmp al, '.'
-    jne .st_v
+    jne .chk_sep_v
     mov dl, 1
+    jmp .st_v
+.chk_sep_v:
+    cmp al, '\'
+    je .clr_dot_v
+    cmp al, '/'
+    je .clr_dot_v
+    cmp al, ':'
+    jne .st_v
+.clr_dot_v:
+    xor dl, dl
 .st_v:
     stosb
     jmp .cp_vl
@@ -1923,14 +2924,20 @@ cmd_if:
     sub cl, '0'
     imul ax, 10
     add ax, cx
+    cmp ax, 256
+    jbe .el_nx
+    mov ax, 256
+.el_nx:
     inc si
     jmp .el_lp
 .el_done:
     pop si
+    cmp ax, 255
+    ja .el_false
     mov bl, [last_exit_code]
-    xor ah, ah
     cmp bl, al
     jae .el_true
+.el_false:
     xor al, al
     jmp .apply_result
 .el_true:
@@ -2011,6 +3018,9 @@ run_batch_file:
     ; DS:SI = path to .BAT file
     pushad
     push es
+    inc byte [cs:batch_active]
+.reopen_chained:
+    mov byte [cs:batch_chain_flag], 0
     mov dx, si
     mov ax, 0x3D00
     int 0x21
@@ -2193,6 +3203,19 @@ run_batch_file:
     pop si
     pop es
 
+    ; Check if another .BAT was chained without CALL -> free current MCB & tail-open!
+    cmp byte [cs:batch_chain_flag], 1
+    jne .chk_goto
+    mov ah, 0x49
+    int 0x21
+    push cs
+    pop ds
+    push cs
+    pop es
+    mov si, resolved_path
+    jmp .reopen_chained
+
+.chk_goto:
     ; Check if GOTO <label> was executed inside this batch file!
     cmp byte [cs:batch_goto_flag], 1
     jne .b_line
@@ -2214,6 +3237,7 @@ run_batch_file:
     mov ah, 0x3E
     int 0x21
 .done:
+    dec byte [cs:batch_active]
     pop es
     popad
     ret
@@ -2539,7 +3563,9 @@ skip_spaces:
     ret
 
 get_token:
-    ; Extracts next whitespace-delimited token from DS:SI into ES:DI, advances SI
+    ; Extracts next whitespace-delimited token from DS:SI into ES:DI (max 70 B), advances SI
+    push cx
+    mov cx, 70
     call skip_spaces
 .lp:
     mov al, [si]
@@ -2549,13 +3575,18 @@ get_token:
     je .end
     cmp al, 9
     je .end
+    test cx, cx
+    jz .skip_ovf
     mov [di], al
-    inc si
     inc di
+    dec cx
+.skip_ovf:
+    inc si
     jmp .lp
 .end:
     mov byte [di], 0
     call skip_spaces
+    pop cx
     ret
 
 streq_ci:
@@ -2618,6 +3649,7 @@ kw_set          db 'SET', 0
 kw_path         db 'PATH', 0
 kw_path_eq      db 'PATH=', 0
 kw_prompt       db 'PROMPT', 0
+kw_prompt_eq    db 'PROMPT=', 0
 kw_pause        db 'PAUSE', 0
 kw_exit         db 'EXIT', 0
 kw_dpmi         db 'DPMI', 0
@@ -2642,25 +3674,27 @@ search_dirs     dw dir_cur, dir_dos, dir_games, dir_root, boot_dir_dos, boot_dir
 
 str_system8     db 'SYSTEM  '
 
-msg_welcome     db 13, 10
-                db 'JLITDOS Version 6.22 (MS-DOS 6.22 Compatible Gaming OS)', 13, 10
-                db 'Type HELP for commands, MEM /C for memory map, or STARBLIT to play!', 13, 10, 13, 10, '$'
+msg_welcome     db 13, 10, 'JLITDOS Version 6.22 (MS-DOS 6.22 Compatible Gaming OS)', 13, 10
+                db 'Type HELP for commands or MEM /C for memory map.', 13, 10, 13, 10, '$'
 
-msg_ver         db 'JLITDOS Version 6.22 [MS-DOS 6.22 API | HMA Kernel | 0-Low-RAM Gaming Stack]', 13, 10, 13, 10, '$'
+msg_ver         db 'JLITDOS Version 6.22 [HMA Kernel | 0-Low-RAM Gaming Stack]', 13, 10, 13, 10, '$'
 
 msg_help        db 13, 10
-                db 'JLITDOS 6.22 Built-in Commands & Gaming Tools:', 13, 10
-                db '  MEM [/C]    Show Conventional, Upper (UMB), XMS, EMS, & HMA memory map', 13, 10
-                db '  DIR [path]  List directory contents        CLS       Clear screen', 13, 10
-                db '  CD / MD / RD / TYPE / COPY / DEL / REN     File & directory management', 13, 10
-                db '  LH <prog>   Load TSR/program into UMB      KEYB <XX> Switch keyboard layout', 13, 10
-                db '  SELFTEST    Run 10-point OS, RAM, VESA, Mouse, SB16 & DPMI hardware suite', 13, 10
-                db '  VBETEST     UniVBE VESA 2.0 SVGA Linear Framebuffer visual test', 13, 10
-                db '  SBTEST      Sound Blaster 16 DMA PCM + Yamaha OPL3 FM synth audio test', 13, 10
-                db '  STARBLIT    Fast 256-color SVGA arcade game (LFB + Banked, 486-ready)', 13, 10
-                db '  STARBL32    32-bit TrueColor VESA 2.0 LFB edition of StarBlitz 622', 13, 10, 13, 10, '$'
+                db 'JLITDOS 6.22 Commands & Utilities:', 13, 10
+                db '  MEM [/C]   Memory map (636 KB Low + UMB + XMS + EMS + HMA)', 13, 10
+                db '  DIR [/W/P] Directory listing     CLS / VER / SET / PATH / PROMPT', 13, 10
+                db '  CD / MD / RD / TYPE / COPY / DEL / REN / XCOPY / DELTREE / CHKDSK / SYS', 13, 10
+                db '  EDIT <fn>  Text editor           KEYB <XX>  Keyboard (US/NO/DK/SE/DE/UK/FR)', 13, 10
+                db '  LH <prog>  Load into UMB         DPMI [AUTO|ON|OFF]  DPMI 0.9 mode', 13, 10
+                db '  SELFTEST / VBETEST / SBTEST / CDTEST / STARBLIT / STARBL32', 13, 10, 13, 10, '$'
 
 msg_pause       db 'Press any key to continue . . .$'
+msg_echo_on     db 'ECHO is on', 13, 10, '$'
+msg_echo_off    db 'ECHO is off', 13, 10, '$'
+msg_path_pfx    db 'PATH=$'
+msg_no_path     db 'No Path', 13, 10, '$'
+msg_del_sure    db 'All files in directory will be deleted!', 13, 10
+                db 'Are you sure (Y/N)?$'
 msg_dpmi_is_on  db 'Built-in 32-bit DPMI 0.9 Host is ON', 13, 10, '$'
 msg_dpmi_is_off db 'Built-in 32-bit DPMI 0.9 Host is OFF (Bare-Metal XMS Mode)', 13, 10, '$'
 msg_dpmi_auto   db 'Built-in 32-bit DPMI 0.9 Host is AUTO (Auto-detect DOS extenders)', 13, 10, '$'
@@ -2671,13 +3705,13 @@ msg_fnf         db 'File not found', 13, 10, '$'
 msg_err_op      db 'Access denied or path error', 13, 10, '$'
 msg_exec_err    db 'Unable to execute program (insufficient memory)', 13, 10, '$'
 msg_copied      db '        1 file(s) copied', 13, 10, '$'
+msg_copied_n    db ' file(s) copied', 13, 10, '$'
 
 vol_query_spec  db 'C:\*.*', 0
 msg_dir_hdr1    db 13, 10, ' Volume in drive '
 msg_dir_drv1    db 'C is $'
 msg_no_vol      db 'NO NAME$'
-msg_dir_hdr2    db 13, 10, ' Directory of '
-msg_dir_drv2    db 'C:\$'
+msg_dir_hdr2    db 13, 10, ' Directory of $'
 msg_dir_tag     db '   <DIR>     $'
 msg_sp6         db '      $'
 msg_sp16        db '                $'
@@ -2711,47 +3745,60 @@ msg_b_close     db ' bytes)', 13, 10, '$'
 msg_hma_active  db 'JLITDOS is resident in the high memory area (HMA).', 13, 10
                 db 'Active 0-Low-RAM Gaming Stack: UniVBE 2.0 + INT 33h Mouse + SB16/OPL3 + DPMI 0.9', 13, 10, 13, 10, '$'
 
-; --- Uninitialized / Scratch Buffers ---
-is_primary      db 0
-lh_requested    db 0
-redir_append    db 0
-saved_stdout_h  dw 0xFFFF
-redir_file_buf  times 68 db 0
-mem_classify    db 0
-resolved_is_bat db 0
-args_ptr        dw 0
-ext_append_ptr  dw 0
-cp_src_h        dw 0
-cp_dst_h        dw 0
-dir_files_cnt   dw 0
-dir_drv_idx     db 2
+; --- Uninitialized / Scratch Buffers (Zeroed at startup -> 0 B on disk!) ---
+section .bss
+bss_start:
+is_primary          resb 1
+lh_requested        resb 1
+is_call_cmd         resb 1
+batch_active        resb 1
+batch_chain_flag    resb 1
+echo_state          resb 1
+redir_append        resb 1
+mem_classify        resb 1
+resolved_is_bat     resb 1
+dir_drv_idx         resb 1
+dir_wide            resb 1
+dir_paged           resb 1
+dir_col_idx         resb 1
+dir_line_cnt        resb 1
+last_exit_code      resb 1
+if_neg              resb 1
+batch_goto_flag     resb 1
+                    resb 1
+saved_stdout_h      resw 1
+args_ptr            resw 1
+ext_append_ptr      resw 1
+cp_src_ptr          resw 1
+cp_src_h            resw 1
+cp_dst_h            resw 1
+dir_files_cnt       resw 1
+                    resw 1
+dir_bytes_sum       resd 1
+conv_used_b         resd 1
+conv_free_b         resd 1
+conv_largest_b      resd 1
+umb_used_b          resd 1
+umb_free_b          resd 1
+umb_largest_b       resd 1
+xms_far_ptr         resd 1
 
-align 4
-dir_bytes_sum   dd 0
-conv_used_b     dd 0
-conv_free_b     dd 0
-conv_largest_b  dd 0
-umb_used_b      dd 0
-umb_free_b      dd 0
-umb_largest_b   dd 0
-xms_far_ptr     dd 0
+COPY_BUF_SZ         equ 288
 
-exec_pblk       times 14 db 0
-shell_dta       times 64 db 0
-in_buf          times 130 db 0
-cmd_line_buf    times 130 db 0
-child_tail      times 130 db 0
-verb_buf        times 68 db 0
-tok1_buf        times 80 db 0
-tok2_buf        times 80 db 0
-resolved_path   times 80 db 0
-cwd_buf         times 68 db 0
-copy_buf        times 512 db 0
-last_exit_code  db 0
-if_neg          db 0
-batch_goto_flag db 0
-batch_goto_label times 32 db 0
+exec_pblk           resb 14
+shell_dta           resb 64
+redir_file_buf      resb 68
+in_buf:
+child_tail          resb 130
+cmd_line_buf        resb 130
+verb_buf            resb 68
+tok1_buf            resb 74
+tok2_buf            resb 74
+resolved_path       resb 74
+cwd_buf             resb 72
+batch_goto_label    resb 32
+copy_buf            resb COPY_BUF_SZ
 
-align 16
-shell_stack     times 1024 db 0
+alignb 16
+shell_stack         resb 384
 shell_stack_top:

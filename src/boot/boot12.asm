@@ -14,6 +14,7 @@
 %include "dos_defs.inc"
 
 %define VAR_LOAD_SEG        0x7A00  ; word
+%define VAR_DATA_LBA        0x7A02  ; word
 
 jmp short boot_start
 nop
@@ -57,8 +58,8 @@ boot_start:
     mov si, msg_boot
     call print_str
 
-    ; 1. Load entire 9-sector FAT12 table (LBA 1..9) into 0000:0800
-    mov ax, 1
+    ; 1. Load FAT12 table (starting at [reserved_secs]) into 0000:0800
+    mov ax, [reserved_secs]
     mov bx, 0x0800
     mov cx, [secs_per_fat]
 .load_fat:
@@ -69,9 +70,18 @@ boot_start:
     pop cx
     loop .load_fat
 
-    ; 2. Scan Root Directory (LBA 19..32, 14 sectors) at 0000:0500 for JLITKERNSYS
-    mov ax, 19
-    mov cx, 14
+    ; 2. Compute Root Dir LBA & Data LBA dynamically from BPB (supports 720K/1.44M/2.88M!)
+    mov al, [num_fats]
+    cbw
+    mul word [secs_per_fat]
+    add ax, [reserved_secs]     ; AX = root_lba
+    mov cx, [root_entries]
+    add cx, 15
+    shr cx, 4                   ; CX = root_secs
+    mov dx, ax
+    add dx, cx
+    mov [VAR_DATA_LBA], dx
+
 .root_lp:
     push cx
     mov bx, 0x0500
@@ -83,6 +93,10 @@ boot_start:
 .ent_lp:
     cmp byte [di], 0
     je boot_err
+    cmp byte [di], 0xE5
+    je .ent_next
+    test byte [di + 11], 0x18   ; Skip directories & volume labels
+    jnz .ent_next
     push di
     push cx
     mov si, kern_filename
@@ -91,6 +105,7 @@ boot_start:
     pop cx
     pop di
     je .found
+.ent_next:
     add di, 32
     dec dx
     jnz .ent_lp
@@ -109,15 +124,24 @@ boot_start:
     cmp bp, 0x0FF8
     jae .launch
 
-    ; LBA = 33 + (bp - 2) * 1
-    mov ax, bp
-    add ax, 31                  ; 33 - 2 = 31
+    ; LBA = VAR_DATA_LBA + (bp - 2) * sec_per_clus
+    lea ax, [bp - 2]
+    mov cl, [sec_per_clus]
+    xor ch, ch
+    mul cx
+    add ax, [VAR_DATA_LBA]
+    mov cl, [sec_per_clus]
+.csec_lp:
+    push cx
     push es
     mov es, [VAR_LOAD_SEG]
     xor bx, bx
     call read_sec_16
     pop es
     add word [VAR_LOAD_SEG], 0x0020
+    inc ax
+    pop cx
+    loop .csec_lp
 
     ; Decode next 12-bit FAT12 entry from 0000:0800
     mov bx, bp

@@ -87,14 +87,17 @@ dev_interrupt:
     mov es, [cs:req_ptr_seg]
     mov bx, [cs:req_ptr_off]
     cmp byte [es:bx + 2], 0     ; Command 0 = INIT?
-    jne .done_cmd
+    jne .unk_cmd
     call vbe_driver_init
     mov es, [cs:req_ptr_seg]
     mov bx, [cs:req_ptr_off]
     mov word [es:bx + 0x0E], resident_end
     mov [es:bx + 0x10], cs
-.done_cmd:
     mov word [es:bx + 3], 0x0100 ; Status = Done
+    jmp short .ret_cmd
+.unk_cmd:
+    mov word [es:bx + 3], 0x8103 ; Error: Unknown command
+.ret_cmd:
     pop bx
     pop es
     pop ds
@@ -156,6 +159,23 @@ int10_handler:
     pop ax
     jmp .clear_vbe_state
 .chk_bga_dis:
+    cmp byte [cs:chipset_type], CHIP_CIRRUS
+    jne .chk_bga_only
+    push ax
+    push dx
+    mov dx, 0x03C4
+    mov ax, 0x1206
+    out dx, ax
+    mov al, 0x07
+    out dx, al
+    inc dx
+    in al, dx
+    and al, 0x0F                ; Disable Cirrus PCI LFB mapping for standard VGA modes!
+    out dx, al
+    pop dx
+    pop ax
+    jmp .clear_vbe_state
+.chk_bga_only:
     cmp byte [cs:chipset_type], CHIP_BGA
     jne .clear_vbe_state
     cmp byte [cs:vbe_active], 0
@@ -171,10 +191,19 @@ int10_handler:
     pop dx
     pop ax
 .clear_vbe_state:
+    ; Preserve caller's DX (and all other registers!) across INT 10h AH=00h
+    push ax
+    push ds
+    and al, 0x7F
+    xor ah, ah
+    mov [cs:cur_vbe_mode], ax
     mov byte [cs:vbe_active], 0
     mov byte [cs:dac_bits], 6
-    movzx dx, al
-    mov [cs:cur_vbe_mode], dx
+    mov ax, LOW_STUB_SEG
+    mov ds, ax
+    mov byte [ds:LS_VBE_ACTIVE], 0
+    pop ds
+    pop ax
 .chain_bios:
     jmp far [cs:old_int10_off]
 
@@ -252,7 +281,10 @@ int10_handler:
 .enhance_rom_4f00:
     ; Upgrade underlying S3 / Cirrus / Tseng VBE 1.2 ROM Controller Info -> VBE 2.0 (0x0200)!
     push bx
+    push cx
+    push si
     push di
+    push ds
     push es
     xor bx, bx
     cmp dword [es:di], 'VBE2'
@@ -260,20 +292,39 @@ int10_handler:
     mov bl, 1
 .call_rom_4f00:
     push bx
+    push di
+    push es
     pushf
     call far [cs:old_int10_off]
-    pop bx
     pop es
     pop di
+    pop bx
     cmp ax, 0x004F
-    jne .pop_bx_ret
+    jne .pop_4f00_ret
     cmp dword [es:di + 0x00], 'VESA'
-    jne .pop_bx_ret
+    jne .pop_4f00_ret
     cmp word [es:di + 0x04], 0x0200
-    jae .pop_bx_ret
+    jae .pop_4f00_ret
     mov word [es:di + 0x04], 0x0200     ; Upgrade VBE 1.2 -> VBE 2.0!
     test bl, bl
-    jz .pop_bx_ret
+    jz .pop_4f00_ret
+    ; Relocate ROM VideoModePtr list into CS:rom_mode_copy BEFORE writing +0x14..0x21
+    ; (many VBE 1.2 BIOSes place their mode list inside ES:DI+0x14..0xFF!)
+    lds si, [es:di + 0x0E]
+    mov bx, rom_mode_copy
+    mov cx, 63
+    cld
+.cp_rm_modes:
+    lodsw
+    mov [cs:bx], ax
+    add bx, 2
+    cmp ax, 0xFFFF
+    je .rm_modes_ok
+    loop .cp_rm_modes
+    mov word [cs:bx], 0xFFFF
+.rm_modes_ok:
+    mov word [es:di + 0x0E], rom_mode_copy
+    mov      [es:di + 0x10], cs
     mov word [es:di + 0x14], 0x0200     ; VBE 2.0 OemSoftwareRev
     mov word [es:di + 0x16], str_vendor
     mov      [es:di + 0x18], cs
@@ -281,7 +332,12 @@ int10_handler:
     mov      [es:di + 0x1C], cs
     mov word [es:di + 0x1E], str_rev
     mov      [es:di + 0x20], cs
-.pop_bx_ret:
+.pop_4f00_ret:
+    pop es
+    pop ds
+    pop di
+    pop si
+    pop cx
     pop bx
     iret
 
@@ -290,6 +346,18 @@ int10_handler:
     push cx
     push di
     push es
+    ; Pre-zero VBE 2.0 tail (+0x28..0x3F) in case VBE 1.2 ROM only fills 0x00..0x27
+    push ax
+    push cx
+    push di
+    cld
+    add di, 0x28
+    mov cx, 12
+    xor ax, ax
+    rep stosw
+    pop di
+    pop cx
+    pop ax
     and cx, 0x3FFF                      ; Strip LFB bit 14 for VBE 1.2 ROMs
     pushf
     call far [cs:old_int10_off]
@@ -300,6 +368,13 @@ int10_handler:
     jne .enh_ret
     cmp dword [cs:lfb_phys_addr], 0
     je .enh_ret
+    ; Only advertise LFB on supported packed/direct graphics modes (1 plane, non-planar!)
+    test word [es:di + 0x00], 0x0001
+    jz .enh_ret
+    test word [es:di + 0x00], 0x0010
+    jz .enh_ret
+    cmp byte [es:di + 0x18], 1
+    jne .enh_ret
     or word [es:di + 0x00], 0x0080      ; Advertise VBE 2.0 Linear Framebuffer Available!
     push eax
     mov eax, [cs:lfb_phys_addr]
@@ -311,10 +386,35 @@ int10_handler:
 .enhance_rom_4f02:
     ; Support VBE 2.0 LFB bit 14 (0x4000) on native VBE 2.0 ROMs (bit 14 passed through)
     ; AND on VBE 1.2 ROMs (banked mode set + chipset LFB enable)!
-    test bx, 0x4000
-    jz .call_rom_4f02_direct
+    push dx
+    mov dx, bx
+    and dx, 0x3FFF
+    cmp dx, 0x0100
+    pop dx
+    jae .rom_4f02_svga
+    ; Mode < 0x100 via 4F02h: update LS_VBE_ACTIVE = 0 and delegate to ROM
+    push ax
+    push ds
+    mov ax, LOW_STUB_SEG
+    mov ds, ax
+    mov byte [ds:LS_VBE_ACTIVE], 0
+    mov byte [cs:vbe_active], 0
+    pop ds
+    pop ax
+    jmp .chain_bios
 
-    ; First try native VBE 2.0 ROM mode set WITH bit 14 intact (unless S3 VBE 1.2 needs CR59/5A)
+.rom_4f02_svga:
+    test bx, 0x4000
+    jz near .call_rom_4f02_banked
+
+    ; Reject LFB mode request immediately if no LFB exists (and not probing during INIT)
+    cmp dword [cs:lfb_phys_addr], 0
+    jne .try_rom_lfb_4f02
+    mov ax, 0x014F
+    iret
+
+.try_rom_lfb_4f02:
+    ; First try native VBE 2.0 ROM mode set WITH bit 14 intact
     push bx
     mov ax, 0x4F02
     pushf
@@ -323,12 +423,6 @@ int10_handler:
     cmp ax, 0x004F
     je .post_lfb_setup
 
-    ; No verified LFB -> VBE spec: LFB mode request fails (caller falls back to banked)
-    cmp dword [cs:lfb_phys_addr], 0
-    jne .retry_banked_lfb
-    mov ax, 0x014F
-    iret
-.retry_banked_lfb:
     ; VBE 1.2 ROM rejected bit 14 (0x4000): retry banked mode set & enable hardware LFB!
     push bx
     and bx, ~0x4000
@@ -340,6 +434,28 @@ int10_handler:
     jne .enh_ret
 
 .post_lfb_setup:
+    call mark_vbe_active_stub
+    mov [cs:cur_vbe_mode], bx
+    cmp byte [cs:chipset_type], CHIP_CIRRUS
+    jne .chk_post_tseng
+    ; Program Cirrus GD543x/5446 PCI Linear Framebuffer Enable (SR06=0x12, SR07 |= 0x10)
+    push ax
+    push dx
+    mov dx, 0x03C4
+    mov ax, 0x1206
+    out dx, ax
+    mov al, 0x07
+    out dx, al
+    inc dx
+    in al, dx
+    or al, 0x10
+    out dx, al
+    pop dx
+    pop ax
+    mov ax, 0x004F
+    iret
+
+.chk_post_tseng:
     cmp byte [cs:chipset_type], CHIP_TSENG
     jne .chk_post_s3
     cmp dword [cs:lfb_phys_addr], 0
@@ -429,8 +545,17 @@ int10_handler:
     mov ax, 0x004F
     iret
 
-.call_rom_4f02_direct:
-    jmp .chain_bios
+.call_rom_4f02_banked:
+    push bx
+    pushf
+    call far [cs:old_int10_off]
+    pop bx
+    cmp ax, 0x004F
+    jne .rom_4f02_b_ret
+    mov [cs:cur_vbe_mode], bx
+    call mark_vbe_active_stub
+.rom_4f02_b_ret:
+    iret
 
 .native_bga_vbe:
     cmp al, 0x00
@@ -582,8 +707,10 @@ int10_handler:
     mov word [es:di + 0x25], 0x1808             ; RsvdMask=8, RsvdPos=24
 
 .fill_lfb:
+    push eax
     mov eax, [cs:lfb_phys_addr]
     mov [es:di + 0x28], eax                     ; PhysBasePtr (VBE 2.0 Linear Framebuffer!)
+    pop eax
 
     pop di
     pop si
@@ -610,20 +737,42 @@ int10_handler:
     push si
 
     mov cx, bx
-    and cx, 0x01FF
-    ; Standard VGA mode < 0x100? Delegate to VGA BIOS!
+    and cx, 0x3FFF
+    ; Standard VGA mode < 0x100? Disable BGA first & delegate to VGA BIOS!
     cmp cx, 0x0100
     jae .find_svga
+    cmp byte [cs:vbe_active], 0
+    je .bga_to_vga
+    push cx
+    mov cx, VBE_DISPI_INDEX_ENABLE
+    xor ax, ax
+    call bga_write
+    pop cx
+.bga_to_vga:
     mov ax, cx
+    test bx, 0x8000
+    jz .bga_vga_call
+    or al, 0x80
+.bga_vga_call:
     pushf
     call far [cs:old_int10_off]
     mov byte [cs:vbe_active], 0
     mov [cs:cur_vbe_mode], cx
+    push ds
+    mov ax, LOW_STUB_SEG
+    mov ds, ax
+    mov byte [ds:LS_VBE_ACTIVE], 0
+    pop ds
     jmp .set_ok
 
 .find_svga:
+    test bx, 0x4000
+    jz .bga_chk_mode
+    cmp dword [cs:lfb_phys_addr], 0
+    je near .set_fail
+.bga_chk_mode:
     call find_mode_entry
-    jc .set_fail
+    jc near .set_fail
 
     ; First put standard VGA registers into clean Mode 13h graphics state so
     ; A0000h memory aperture, DAC, and attribute controller are properly primed!
@@ -690,8 +839,8 @@ int10_handler:
     call bga_write
 
     mov [cs:cur_vbe_mode], bx
-    mov byte [cs:vbe_active], 1
     mov byte [cs:dac_bits], 6
+    call mark_vbe_active_stub
 
 .set_ok:
     pop si
@@ -750,18 +899,51 @@ vbe_win_core:
     mov ax, 0x004F
     ret
 
-; --- 4F06h: Logical Scan Line Length ---
+; --- 4F06h: Logical Scan Line Length (BL=0 Set Pixels, 1 Get, 2 Set Bytes, 3 Get Max) ---
 vbe_4f06_scanline:
+    cmp bl, 0x03
+    ja .sl_err
     cmp bl, 0x01
     je .sl_get
+    cmp bl, 0x03
+    je .sl_max
     cmp bl, 0x00
-    jne .sl_get
+    je .sl_set_px
+    ; BL=02h: Set Scan Line Length in Bytes (CX -> pixels)
+    push ax
+    push dx
+    mov ax, cx
+    movzx cx, byte [cs:cur_bpp]
+    add cx, 7
+    shr cx, 3
+    xor dx, dx
+    add ax, cx
+    dec ax
+    div cx
+    mov cx, ax
+    pop dx
+    pop ax
+.sl_set_px:
+    cmp cx, 1
+    jb .sl_err
     mov [cs:cur_virt_w], cx
     push ax
+    push cx
     mov ax, cx
     mov cx, VBE_DISPI_INDEX_VIRT_W
     call bga_write
+    pop cx
     pop ax
+    jmp short .sl_get
+.sl_max:
+    mov cx, 4096
+    movzx bx, byte [cs:cur_bpp]
+    add bx, 7
+    shr bx, 3
+    imul bx, cx
+    mov dx, 4096
+    mov ax, 0x004F
+    iret
 .sl_get:
     mov cx, [cs:cur_virt_w]
     movzx bx, byte [cs:cur_bpp]
@@ -769,28 +951,62 @@ vbe_4f06_scanline:
     shr bx, 3
     imul bx, cx                 ; BX = bytes per scanline
     mov [cs:cur_virt_bytes], bx
-    mov dx, 1024                ; Max scanlines
+    ; Compute max scanlines DX = (vram_64k_blocks * 65536) / BX
+    push eax
+    movzx eax, word [cs:vram_64k_blocks]
+    shl eax, 16
+    xor edx, edx
+    push ecx
+    movzx ecx, bx
+    jecxz .sl_def_dx
+    div ecx
+    cmp eax, 0xFFFF
+    jbe .sl_dx_ok
+    mov eax, 0xFFFF
+    jmp short .sl_dx_ok
+.sl_def_dx:
+    mov eax, 1024
+.sl_dx_ok:
+    pop ecx
+    mov dx, ax
+    pop eax
     mov ax, 0x004F
+    iret
+.sl_err:
+    mov ax, 0x014F
     iret
 
 ; --- 4F07h: Set/Get Display Start (Hardware Scrolling & Tear-Free Page Flipping!) ---
 vbe_4f07_disp_start:
     cmp bl, 0x01
     je .ds_get
+    push bx
+    and bl, 0x7F
+    cmp bl, 0x00
+    pop bx
+    jne .ds_err
     test bl, 0x80               ; Bit 7 = Wait for Vertical Retrace (VSync)!
     jz .ds_set
     push dx
+    push cx
     push ax
     mov dx, 0x03DA
+    mov cx, 40000
 .wv1:
     in al, dx
     test al, 8
-    jnz .wv1
+    jz .wv2_prep
+    loop .wv1
+.wv2_prep:
+    mov cx, 40000
 .wv2:
     in al, dx
     test al, 8
-    jz .wv2
+    jnz .wv_done
+    loop .wv2
+.wv_done:
     pop ax
+    pop cx
     pop dx
 .ds_set:
     mov [cs:disp_x_off], cx
@@ -811,10 +1027,26 @@ vbe_4f07_disp_start:
     mov dx, [cs:disp_y_off]
     mov ax, 0x004F
     iret
+.ds_err:
+    mov ax, 0x014F
+    iret
+
+mark_vbe_active_stub:
+    push ax
+    push ds
+    mov byte [cs:vbe_active], 1
+    mov ax, LOW_STUB_SEG
+    mov ds, ax
+    mov byte [ds:LS_VBE_ACTIVE], 1
+    pop ds
+    pop ax
+    ret
 
 ; --- 4F08h: Set/Get DAC Palette Format (6-bit vs 8-bit DAC) ---
 vbe_4f08_dac:
     cmp bl, 0x01
+    ja .dac_err
+    push cx
     je .dac_get
     mov al, bh
     cmp al, 8
@@ -833,8 +1065,12 @@ vbe_4f08_dac:
     or ax, (VBE_DISPI_DAC8 | VBE_DISPI_NOCLEARMEM)
     call bga_write
 .dac_get:
+    pop cx
     mov bh, [cs:dac_bits]
     mov ax, 0x004F
+    iret
+.dac_err:
+    mov ax, 0x014F
     iret
 
 ; --- 4F09h: Load/Get Palette Data (ES:DI = BGRx dwords, CX = count, DX = start) ---
@@ -942,7 +1178,9 @@ vbe_pm32_table:
     dw 0
 
 pm32_set_bank:
+    ; Fixed 26-byte slot (patched for Cirrus/S3/Tseng at INIT if non-BGA; preserves ALL regs!)
     push eax
+    push ecx
     push edx
     mov ecx, edx
     mov dx, VBE_DISPI_IOPORT_INDEX
@@ -952,24 +1190,39 @@ pm32_set_bank:
     mov ax, cx
     out dx, ax
     pop edx
+    pop ecx
     pop eax
     ret
+    nop
+    nop
+pm32_set_bank_end:
 
 pm32_set_disp:
     push eax
+    push ecx
     push edx
     test bl, 0x80
     jz .no_vs
     mov dx, 0x03DA
+    mov ecx, 80000
 .vs1:
     in al, dx
     test al, 8
+    jz .vs2_p
+    dec ecx
     jnz .vs1
+.vs2_p:
+    mov ecx, 80000
 .vs2:
     in al, dx
     test al, 8
-    jz .vs2
+    jnz .no_vs
+    dec ecx
+    jnz .vs2
 .no_vs:
+    pop edx
+    pop ecx
+    push edx
     ; Standard VGA CRTC start address high/low (CX = low16, DX = high16 of pixel/4)
     mov ah, ch
     mov al, 0x0C
@@ -987,6 +1240,24 @@ pm32_set_pal:
     push ecx
     push edx
     push edi
+    movzx ecx, cx
+    jecxz .p32_done
+    test bl, 0x80
+    jz .p32_out
+    push ecx
+    push edx
+    mov dx, 0x03DA
+    mov ecx, 80000
+.pvs:
+    in al, dx
+    test al, 8
+    jnz .pvs_ok
+    dec ecx
+    jnz .pvs
+.pvs_ok:
+    pop edx
+    pop ecx
+.p32_out:
     mov al, dl
     mov dx, 0x03C8
     out dx, al
@@ -1001,6 +1272,7 @@ pm32_set_pal:
     add edi, 4
     dec ecx
     jnz .p32_lp
+.p32_done:
     pop edi
     pop edx
     pop ecx
@@ -1054,6 +1326,7 @@ find_mode_entry:
 ; --- Resident VBE Data ---
 disp_x_off      dw 0
 disp_y_off      dw 0
+rom_mode_copy   times 64 dw 0xFFFF
 
 str_oem_name    db 'JLITDOS UniVBE 2.0/3.0 Universal SVGA', 0
 str_vendor      db 'JLITDOS Systems', 0
@@ -1116,6 +1389,11 @@ vbe_driver_init:
     pop ds
 
     ; 1. Probe Bochs Graphics Adapter VBE_DISPI Controller (0x01CE/0x01CF)
+    ;    First check 0x01CF is not an unmapped floating bus (0xFFFF) before writing!
+    mov dx, VBE_DISPI_IOPORT_DATA
+    in ax, dx
+    cmp ax, 0xFFFF
+    je .probe_pci_svga
     mov cx, VBE_DISPI_INDEX_ID
     mov ax, 0xB0C4
     call bga_write
@@ -1175,26 +1453,35 @@ vbe_driver_init:
 
 .found_cirrus:
     mov byte [chipset_type], CHIP_CIRRUS
-    ; Unlock Cirrus Extended Sequencer (SR06 = 0x12)
+    ; Unlock Cirrus Extended Sequencer (SR06 = 0x12) & patch PM32 GR09 banking stub
     mov dx, 0x03C4
     mov ax, 0x1206
     out dx, ax
+    mov si, pm32_tpl_cirrus
+    mov cx, (pm32_tpl_cirrus_end - pm32_tpl_cirrus)
+    call patch_pm32_bank_slot
     mov dx, msg_cirrus_ok
     jmp .install_hook
 
 .found_s3:
     mov byte [chipset_type], CHIP_S3
-    ; Unlock S3 CRTC registers (CR38 = 0x48, CR39 = 0xA5)
+    ; Unlock S3 CRTC registers (CR38 = 0x48, CR39 = 0xA5) & patch PM32 CR6A banking stub
     mov dx, 0x03D4
     mov ax, 0x4838
     out dx, ax
     mov ax, 0xA539
     out dx, ax
+    mov si, pm32_tpl_s3
+    mov cx, (pm32_tpl_s3_end - pm32_tpl_s3)
+    call patch_pm32_bank_slot
     mov dx, msg_s3_ok
     jmp .install_hook
 
 .found_tseng:
     mov byte [chipset_type], CHIP_TSENG
+    mov si, pm32_tpl_tseng
+    mov cx, (pm32_tpl_tseng_end - pm32_tpl_tseng)
+    call patch_pm32_bank_slot
     mov dx, msg_tseng_ok
 
 .install_hook:
@@ -1244,13 +1531,14 @@ vbe_driver_init:
 
 ; -----------------------------------------------------------------------------
 ; verify_lfb_works: Sets 640x480x8 with LFB bit 14 (through our own INT 10h hook, so
-; any chipset-specific LFB enable runs), then writes & reads back two patterns at
-; the LFB physical address via standard BIOS INT 15h AH=87h block moves. Any
-; failure clears lfb_phys_addr -> pure banked VBE (always correct). Restores mode 3.
+; any chipset-specific LFB enable runs), then writes & reads back two 32-bit patterns
+; directly at the full 32-bit LFB physical address via a flat 4 GB FS descriptor
+; (immune to 24-bit BIOS INT 15h AH=87h address truncation!). Restores mode 3.
 ; -----------------------------------------------------------------------------
 verify_lfb_works:
     pushad
     push es
+    push fs
     cmp dword [lfb_phys_addr], 0
     je .out
     mov ax, 0x4F02
@@ -1259,11 +1547,18 @@ verify_lfb_works:
     cmp ax, 0x004F
     jne .bad
 
+    ; Build 32-bit GDTR linear base for CS:vfy_flat_gdt
+    mov ax, cs
+    movzx eax, ax
+    shl eax, 4
+    add eax, vfy_flat_gdt
+    mov [vfy_flat_gdtr + 2], eax
+
     mov ebp, 0x5AA5C33C
-    call .probe_pattern
+    call .probe_pattern_flat
     jc .bad
     mov ebp, 0x0F1E2D3C
-    call .probe_pattern
+    call .probe_pattern_flat
     jc .bad
     jmp .restore
 .bad:
@@ -1272,80 +1567,113 @@ verify_lfb_works:
     mov ax, 0x0003
     int 0x10
 .out:
+    pop fs
     pop es
     popad
     ret
 
-; EBP = pattern -> CF=1 on mismatch/BIOS error
-.probe_pattern:
-    mov [vfy_buf], ebp
-    mov ax, cs
-    movzx eax, ax
-    shl eax, 4
-    add eax, vfy_buf
-    mov edx, [lfb_phys_addr]
-    call bios_move4                 ; local -> LFB
-    jc .pp_ret
-    not dword [vfy_buf]
-    mov eax, [lfb_phys_addr]
-    mov dx, cs
-    movzx edx, dx
-    shl edx, 4
-    add edx, vfy_buf
-    call bios_move4                 ; LFB -> local
-    jc .pp_ret
-    cmp [vfy_buf], ebp
-    je .pp_ret                      ; ZF=1 -> CF already 0 from cmp equal
+; EBP = pattern -> writes & reads back [lfb_phys_addr] using 32-bit 4 GB FS limit (CF=1 on mismatch)
+.probe_pattern_flat:
+    pushfd
+    cli
+    lgdt [cs:vfy_flat_gdtr]
+    mov eax, cr0
+    or al, 1
+    mov cr0, eax
+    jmp short $+2
+    mov bx, 0x0008
+    mov fs, bx
+    and al, 0xFE
+    mov cr0, eax
+    jmp short $+2
+    xor bx, bx
+    mov fs, bx
+
+    mov edx, [cs:lfb_phys_addr]
+    mov ecx, [fs:edx]           ; Save original 4 bytes (and guard IVT [0000:0000]!)
+    mov edi, [fs:0]
+    mov [fs:edx], ebp
+    out 0xEB, al
+    mov esi, [fs:edx]
+    cmp [fs:0], edi             ; Did write alias to physical 0x00000000?
+    jne .aliased_bad
+    mov [fs:edx], ecx
+    popfd
+    cmp esi, ebp
+    je .pp_ok
     stc
-.pp_ret:
+    ret
+.aliased_bad:
+    mov [fs:0], edi
+    popfd
+    stc
+    ret
+.pp_ok:
+    clc
     ret
 
-; bios_move4: Copies 4 bytes from physical EAX to physical EDX via INT 15h AH=87h
-bios_move4:
+patch_pm32_bank_slot:
     push es
-    push cx
-    push si
     push di
-    push eax
     push cs
     pop es
-    mov di, vfy_gdt
-    push ax
-    xor ax, ax
-    mov cx, 24
+    mov di, pm32_set_bank
     cld
-    rep stosw
-    pop ax
-    pop eax
-    push eax
-    mov word [vfy_gdt + 0x10], 0xFFFF
-    mov [vfy_gdt + 0x12], ax
-    shr eax, 16
-    mov [vfy_gdt + 0x14], al
-    mov byte [vfy_gdt + 0x15], 0x93
-    mov [vfy_gdt + 0x17], ah
-    mov word [vfy_gdt + 0x18], 0xFFFF
-    mov [vfy_gdt + 0x1A], dx
-    push edx
-    shr edx, 16
-    mov [vfy_gdt + 0x1C], dl
-    mov byte [vfy_gdt + 0x1D], 0x93
-    mov [vfy_gdt + 0x1F], dh
-    pop edx
-    mov si, vfy_gdt
-    mov cx, 2                       ; 2 words = 4 bytes
-    mov ah, 0x87
-    int 0x15
-    pop eax
+    rep movsb
     pop di
-    pop si
-    pop cx
     pop es
     ret
 
-align 4
-vfy_buf             dd 0
-vfy_gdt             times 48 db 0
+[BITS 32]
+; Transient 32-bit PM Fn 5 templates (<= 26 bytes each, copied over pm32_set_bank at INIT!)
+pm32_tpl_s3:
+    push eax
+    push edx
+    mov ah, dl
+    mov al, 0x6A
+    mov dx, 0x03D4
+    out dx, ax
+    pop edx
+    pop eax
+    ret
+pm32_tpl_s3_end:
+
+pm32_tpl_cirrus:
+    push eax
+    push edx
+    mov ah, dl
+    shl ah, 4                   ; 64KB bank -> 4KB Cirrus GR09 granularity (* 16)
+    mov al, 0x09
+    mov dx, 0x03CE
+    out dx, ax
+    pop edx
+    pop eax
+    ret
+pm32_tpl_cirrus_end:
+
+pm32_tpl_tseng:
+    push eax
+    push edx
+    mov al, dl
+    and al, 0x0F
+    mov ah, al
+    shl ah, 4
+    or al, ah
+    mov dx, 0x03CD
+    out dx, al
+    pop edx
+    pop eax
+    ret
+pm32_tpl_tseng_end:
+[BITS 16]
+
+align 8
+vfy_flat_gdt:
+    dq 0x0000000000000000
+    dq 0x00CF92000000FFFF
+vfy_flat_gdtr:
+    dw 15
+    dd 0
 init_msg_ptr        dw 0
 msg_banked          db 'none/banked$'
 

@@ -47,15 +47,32 @@ init_dpmi_host:
     push ds
     push es
 
-    ; Allocate 1.5 KB (96 paragraphs) in UMB for <1MB Real-Mode Reflection Stack!
+    ; Guard machines with <2 MB RAM where DPMI host pool was not reserved
+    cmp dword [cs:dpmi_host_phys_kb], 0
+    je .disable_dpmi
+
+    ; Allocate 1.5 KB (96 paragraphs) in UMB for <1MB Real-Mode Reflection Stack & 512B Bounce!
     mov cx, 96
     mov dx, MCB_OWNER_DOS
     call alloc_sys_umb_or_low
+    jc .disable_dpmi
     mov [cs:dpmi_rm_stack_seg], ax
     dec ax
     mov es, ax
     mov dword [es:MCB_NAME], 'DPMI'
     mov dword [es:MCB_NAME + 4], '32  '
+    jmp short .init_tables
+
+.disable_dpmi:
+    mov ax, LOW_STUB_SEG
+    mov ds, ax
+    mov byte [ds:LS_DPMI_ENABLED], 0
+    pop es
+    pop ds
+    popad
+    ret
+
+.init_tables:
 
     ; Clear user descriptors & PM custom vector table
     push cs
@@ -134,10 +151,17 @@ init_dpmi_host:
     sub eax, 10
     mov [ds:edx + 6], eax
 
-    ; Initialize default PM vector table at [edi + 0x0800 + ecx*8] -> stub EDX, sel 0x20
+    ; Initialize default PM interrupt vector table at [edi + 0x0800 + ecx*8]
+    ; and 32-entry CPU exception handler table at [edi + 0x2000 + ecx*8]
     mov [ds:edi + 0x0800 + ecx*8 + 0], edx
     mov word [ds:edi + 0x0800 + ecx*8 + 4], SEL_FLAT_CS32
     mov word [ds:edi + 0x0800 + ecx*8 + 6], 0
+    cmp ecx, 32
+    jae .skip_exc_init
+    mov [ds:edi + 0x2000 + ecx*8 + 0], edx
+    mov word [ds:edi + 0x2000 + ecx*8 + 4], SEL_FLAT_CS32
+    mov word [ds:edi + 0x2000 + ecx*8 + 6], 0
+.skip_exc_init:
 
     inc ecx
     cmp ecx, 256
@@ -145,6 +169,51 @@ init_dpmi_host:
 
     popfd
     pop es
+    pop ds
+    popad
+    ret
+
+; Resets all 256 PM interrupt vectors & 32 exception vectors to default stubs
+; so a previous DPMI client's hooked timer/IRQ/exception handlers never crash the next client!
+dpmi_reset_pm_vectors:
+    pushad
+    push ds
+    pushfd
+    cli
+    lgdt [cs:copy_gdtr]
+    mov eax, cr0
+    or al, 1
+    mov cr0, eax
+    jmp short $+2
+    mov cx, 0x0008
+    mov ds, cx
+    and al, 0xFE
+    mov cr0, eax
+    jmp short $+2
+    xor cx, cx
+    mov ds, cx
+
+    mov edi, [cs:dpmi_idtr_base]
+    mov ebx, [cs:dpmi_stubs_phys]
+    xor ecx, ecx
+.rv_lp:
+    mov edx, ecx
+    shl edx, 4
+    add edx, ebx
+    mov [ds:edi + 0x0800 + ecx*8 + 0], edx
+    mov word [ds:edi + 0x0800 + ecx*8 + 4], SEL_FLAT_CS32
+    mov word [ds:edi + 0x0800 + ecx*8 + 6], 0
+    cmp ecx, 32
+    jae .rv_nx
+    mov [ds:edi + 0x2000 + ecx*8 + 0], edx
+    mov word [ds:edi + 0x2000 + ecx*8 + 4], SEL_FLAT_CS32
+    mov word [ds:edi + 0x2000 + ecx*8 + 6], 0
+.rv_nx:
+    inc ecx
+    cmp ecx, 256
+    jb .rv_lp
+
+    popfd
     pop ds
     popad
     ret
@@ -173,9 +242,11 @@ hma_dpmi_switch:
     mov [cs:dpmi_client_psp_rm], bx
     pop ds
 
-    ; Reset user descriptors for fresh client if not already active
+    ; Reset user descriptors & PM interrupt/exception vectors for fresh client!
     cmp byte [cs:dpmi_active], 0
     jne .alloc_sels
+    mov word [cs:dpmi_nest_depth], 0
+    call dpmi_reset_pm_vectors
     push es
     push di
     push cx
@@ -220,6 +291,10 @@ hma_dpmi_switch:
     mov cl, 0x92
     call dpmi_create_rm_seg_desc
     mov [cs:dpmi_pm_psp], ax
+    push bx
+    mov bx, ax
+    mov word [cs:dpmi_gdt + bx + 0], 0x00FF
+    pop bx
     ;Also convert PSP[0x2C] environment segment to a PM selector if non-zero!
     push es
     mov es, [cs:dpmi_client_psp_rm]
@@ -321,10 +396,37 @@ dpmi_isr_entry32:
     push ebx
     mov eax, [esp + 8]          ; Vector number (0..255)
 
-    ; Check if this is INT 31h (DPMI API Service!)
+    ; Check if INT 31h (DPMI API Service!)
     cmp eax, 0x31
-    je .handle_int31
+    je near .handle_int31
 
+    ; Distinguish fatal 32-bit CPU faults (#DE=00h, #UD=06h, #DF..#PF=08h..0Eh)
+    ; from Master 8259A PIC Hardware IRQs (IRQ 0..6 also mapped at 08h..0Eh!)
+    ; BEFORE checking 0205h PM interrupt hooks so an IRQ 5 (INT 0Dh) handler
+    ; never receives a #GP fault frame with a CPU error code on the stack!
+    cmp eax, 0x00
+    je near .dpmi_fault_abort
+    cmp eax, 0x06
+    je near .dpmi_fault_abort
+    cmp eax, 0x08
+    jb .chk_custom_pm_vec
+    cmp eax, 0x0E
+    ja .chk_custom_pm_vec
+    ; Read Master PIC In-Service Register (OCW3 = 0x0B -> port 0x20)
+    push ecx
+    mov cl, al
+    sub cl, 8
+    mov bl, 1
+    shl bl, cl
+    mov al, 0x0B
+    out 0x20, al
+    in al, 0x20
+    test al, bl
+    pop ecx
+    mov eax, [esp + 8]
+    jz near .dpmi_fault_abort   ; PIC ISR bit == 0 -> CPU Exception (#GP/#PF/#SS/#NP), abort cleanly!
+
+.chk_custom_pm_vec:
     ; Check if client hooked this PM interrupt vector via INT 31h AX=0205h!
     ; MUST preserve ECX and EDX so reflected INTs (e.g. INT 21h DS:EDX!) are untouched!
     push ecx
@@ -348,37 +450,14 @@ dpmi_isr_entry32:
     pop edx
     pop ecx
 
-    ; Check if INT 21h AH=4Ch (Program Terminate from Protected Mode!)
+    ; Check if INT 21h AH=4Ch or AH=00h (Program Terminate from Protected Mode!)
     cmp eax, 0x21
-    jne .chk_cpu_fault
+    jne .reflect_to_rm
     mov ebx, [esp + 4]          ; Saved EAX is at [esp+4]
     cmp bh, 0x4C
     je .dpmi_client_exit
-
-.chk_cpu_fault:
-    ; Distinguish fatal 32-bit CPU faults (#DE=00h, #UD=06h, #DF..#PF=08h..0Eh)
-    ; from Master 8259A PIC Hardware IRQs (IRQ 0..6 also mapped at 08h..0Eh!).
-    cmp eax, 0x00
-    je .dpmi_fault_abort
-    cmp eax, 0x06
-    je .dpmi_fault_abort
-    cmp eax, 0x08
-    jb .reflect_to_rm
-    cmp eax, 0x0E
-    ja .reflect_to_rm
-    ; Read Master PIC In-Service Register (OCW3 = 0x0B -> port 0x20)
-    push ecx
-    mov cl, al
-    sub cl, 8
-    mov bl, 1
-    shl bl, cl
-    mov al, 0x0B
-    out 0x20, al
-    in al, 0x20
-    test al, bl
-    pop ecx
-    mov eax, [esp + 8]
-    jz .dpmi_fault_abort        ; PIC ISR bit == 0 -> CPU Exception (#GP/#PF/#SS/#NP), abort cleanly!
+    test bh, bh
+    je .dpmi_client_exit0
 
 .reflect_to_rm:
     ; Reflect Hardware IRQs (08h..0Fh, 70h..77h) and Software INTs (10h, 16h, 21h, 2Fh, 33h, 67h...)
@@ -412,6 +491,9 @@ dpmi_isr_entry32:
     or byte [esp + 8], 0x01
     iretd
 
+.dpmi_client_exit0:
+    mov word [esp + 4], 0x4C00
+    jmp short .dpmi_client_exit
 .dpmi_fault_abort:
     mov word [esp + 4], 0x4CFF  ; Exit cleanly with error code 0xFF on unhandled PM fault
 .dpmi_client_exit:
@@ -439,6 +521,26 @@ dpmi_exit_to_rm16:
 .back_in_rm:
     lidt [cs:rm_idtr]
     mov byte [cs:dpmi_active], 0
+    mov word [cs:dpmi_nest_depth], 0
+
+    ; Free all Extended Memory blocks allocated by this DPMI client via INT 31h AX=0501h
+    ; so repeated DPMI runs never leak XMS memory!
+    mov si, xms_handles
+    mov cx, MAX_XMS_HANDLES
+.free_dpmi_xms:
+    cmp byte [cs:si + 0], 1
+    jne .fdx_nx
+    cmp byte [cs:si + 2], 1     ; DPMI client ownership tag?
+    jne .fdx_nx
+    mov byte [cs:si + 0], 2     ; Return to free XMS pool
+    mov byte [cs:si + 1], 0
+    mov word [cs:si + 2], 0
+.fdx_nx:
+    add si, 16
+    loop .free_dpmi_xms
+    call xms_coalesce_free
+    call dpmi_reset_pm_vectors
+
     ; Restore original real-mode environment segment in client's PSP before DOS frees MCBs!
     mov es, [cs:dpmi_client_psp_rm]
     mov ax, [cs:dpmi_saved_env_rm]
@@ -509,12 +611,44 @@ dpmi_reflect_int_to_rm32:
     movzx eax, word [esp + 8]   ; Saved PM ES
     call dpmi_sel_to_rm_seg32
     mov [ds:ebp + 0x22], ax
+    mov dword [ds:ebp + 0x2E], 0 ; SS:SP = 0 -> use host UMB reflection stack
 
     mov eax, [esp + 48]         ; Vector number
     mov [ds:0x000FFFF0 + dpmi_cur_rm_vec], al
+    mov byte [ds:0x000FFFF0 + dpmi_rm_call_mode], 0
 
+    ; Translate 32-bit flat/PM pointers for INT 21h (including >1 MB XMS bounce for Read/Write/Paths!)
+    cmp al, 0x21
+    jne .chk_vbe_ptr_xlat
+    call dpmi_int21_reflect_with_xlat32
+    jmp short .after_rm_exec
+
+.chk_vbe_ptr_xlat:
+    cmp al, 0x10
+    jne .std_rm_exec
+    mov eax, [ds:ebp + 0x1C]
+    cmp ah, 0x4F                ; VESA ES:EDI buffer translation for <1 MB 32-bit flat pointers
+    jne .std_rm_exec
+    mov cx, [esp + 8]
+    call dpmi_get_sel_base32
+    add ecx, [ds:ebp + 0x00]
+    cmp ecx, 0x00100000
+    jae .std_rm_exec
+    mov eax, ecx
+    shr eax, 4
+    mov [ds:ebp + 0x22], ax
+    and ecx, 0x000F
+    mov [ds:ebp + 0x00], ecx
+    call dpmi_exec_rm_int_struct32
+    mov eax, [esp + 16]         ; Restore caller's 32-bit EDI
+    mov [ds:ebp + 0x00], eax
+    jmp short .after_rm_exec
+
+.std_rm_exec:
     ; Execute the Real-Mode Interrupt via our shared RM switcher!
     call dpmi_exec_rm_int_struct32
+
+.after_rm_exec:
 
     ; Copy updated general registers & flags back into saved PM frame (unless Hardware IRQ!)
     movzx eax, byte [ds:0x000FFFF0 + dpmi_cur_rm_vec]
@@ -620,10 +754,15 @@ dpmi_do_rm16:
 
     ; Set up dedicated <1MB Real-Mode Stack in [dpmi_rm_stack_seg] (UMB) so BIOS
     ; INT 10h / INT 13h / INT 16h never receives SS=0xFFFF (>1 MB)!
+    ; (Bytes 0x0000..0x01FF of dpmi_rm_stack_seg are reserved as 512B DPMI I/O bounce buffer!)
     mov bx, [cs:dpmi_nest_depth]
-    shl bx, 8
+    shl bx, 7                   ; 128 bytes per nesting level below 0x0600 (0x0200..0x0600)
     mov ax, 0x0600
     sub ax, bx
+    cmp ax, 0x0260
+    jae .rm_sp_ok
+    mov ax, 0x0260
+.rm_sp_ok:
     mov ss, [cs:dpmi_rm_stack_seg]
     mov sp, ax
 
@@ -640,53 +779,84 @@ dpmi_do_rm16:
     call copy_phys_32
     pop es
 
-    ; Store target INT vector in Low Stub A20-safe <640 KB dynamic interrupt trampoline
+    ; Store target INT vector or CS:IP far pointer in Low Stub A20-safe <640 KB trampoline
     push es
     mov ax, LOW_STUB_SEG
     mov es, ax
     mov al, [cs:dpmi_cur_rm_vec]
     mov [es:LS_DYN_INT_VEC], al
+    mov eax, [ss:bp + 0x2A]     ; struct IP (+2A) and CS (+2C)
+    mov [es:LS_DRV_CALL_PTR], eax
     pop es
 
-    ; Load all registers from [SS:BP] call struct
-    push bp
-    mov ax, [ss:bp + 0x22]
+    ; Switch to caller-provided RM SS:SP if non-zero (per DPMI 0.9 0300h/0301h/0302h spec!)
+    mov [cs:dpmi_saved_host_ss], ss
+    mov [cs:dpmi_saved_host_sp], bp
+    mov ax, [ss:bp + 0x2E]
+    or  ax, [ss:bp + 0x30]
+    jz .load_rm_regs
+    mov ss, [ss:bp + 0x30]
+    mov sp, [ss:bp + 0x2E]
+
+.load_rm_regs:
+    ; Load all registers from [dpmi_saved_host_ss : dpmi_saved_host_sp] call struct
+    mov fs, [cs:dpmi_saved_host_ss]
+    mov bx, [cs:dpmi_saved_host_sp]
+    mov ax, [fs:bx + 0x22]
     mov es, ax
-    mov ax, [ss:bp + 0x24]
+    mov ax, [fs:bx + 0x24]
     mov ds, ax
-    mov edi, [ss:bp + 0x00]
-    mov esi, [ss:bp + 0x04]
-    mov ebx, [ss:bp + 0x10]
-    mov edx, [ss:bp + 0x14]
-    mov ecx, [ss:bp + 0x18]
-    mov eax, [ss:bp + 0x1C]
-    push word [ss:bp + 0x20]
+    mov gs, [fs:bx + 0x28]
+    mov edi, [fs:bx + 0x00]
+    mov esi, [fs:bx + 0x04]
+    mov edx, [fs:bx + 0x14]
+    mov ecx, [fs:bx + 0x18]
+    mov eax, [fs:bx + 0x1C]
+    push word [fs:bx + 0x20]
+    mov ebp, [fs:bx + 0x08]
+    push dword [fs:bx + 0x10]   ; EBX
+    mov fs, [fs:bx + 0x26]
+    pop ebx
     popfw
-    mov ebp, [ss:bp + 0x08]
 
+    cmp byte [cs:dpmi_rm_call_mode], 1
+    je .do_far_call
+    ja .do_iret_call
     call LOW_STUB_SEG:LS_CALL_DYN_INT
+    jmp short .save_rm_regs
+.do_far_call:
+    call LOW_STUB_SEG:LS_CALL_FAR_DRV
+    jmp short .save_rm_regs
+.do_iret_call:
+    call LOW_STUB_SEG:LS_CALL_FAR_IRET
 
-    ; Save returned registers back to [SS:BP] call struct
-    push ebp
-    push ax
+.save_rm_regs:
+    ; Switch back to host UMB stack frame & save returned registers cleanly
     pushf
-    mov bp, sp
-    mov bp, [ss:bp + 8]         ; Recover struct BP pushed before load!
-    pop word [ss:bp + 0x20]     ; Flags
-    pop ax
-    mov [ss:bp + 0x1C], eax
-    pop dword [ss:bp + 0x08]    ; Returned EBP
-    pop ax                      ; Balance `push bp`
+    cli
+    mov [cs:dpmi_ret_eax], eax
+    mov [cs:dpmi_ret_ebx], ebx
+    pop word [cs:dpmi_ret_fl]
+    mov ss, [cs:dpmi_saved_host_ss]
+    mov bp, [cs:dpmi_saved_host_sp]
+    mov sp, bp
     mov [ss:bp + 0x00], edi
     mov [ss:bp + 0x04], esi
-    mov [ss:bp + 0x10], ebx
+    mov [ss:bp + 0x08], ebp
+    mov eax, [cs:dpmi_ret_ebx]
+    mov [ss:bp + 0x10], eax
     mov [ss:bp + 0x14], edx
     mov [ss:bp + 0x18], ecx
+    mov eax, [cs:dpmi_ret_eax]
+    mov [ss:bp + 0x1C], eax
+    mov ax, [cs:dpmi_ret_fl]
+    mov [ss:bp + 0x20], ax
     mov [ss:bp + 0x22], es
     mov [ss:bp + 0x24], ds
+    mov [ss:bp + 0x26], fs
+    mov [ss:bp + 0x28], gs
 
     ; Copy updated 50-byte struct from [SS:BP] (<1 MB) back to physical [dpmi_struct_phys]
-    cli
     movzx esi, word [cs:dpmi_rm_stack_seg]
     shl esi, 4
     movzx eax, bp
@@ -696,8 +866,12 @@ dpmi_do_rm16:
     call copy_phys_32
     add sp, 64
 
-    ; Ensure A20 enabled & re-enter 32-bit Protected Mode!
+    ; Ensure A20 enabled (guarding 0xFF floating Port 0x92!) & re-enter 32-bit Protected Mode!
     in al, 0x92
+    cmp al, 0xFF
+    jne .p92_rm_ok
+    xor al, al
+.p92_rm_ok:
     or al, 2
     and al, 0xFE
     out 0x92, al
@@ -756,31 +930,39 @@ dpmi_int31_handler32:
     cmp ax, 0x000C
     je .set_desc
     cmp ax, 0x0100
-    je .alloc_dos
+    je near .alloc_dos
     cmp ax, 0x0101
-    je .free_dos
+    je near .free_dos
+    cmp ax, 0x0102
+    je near .resize_dos
     cmp ax, 0x0200
-    je .get_rm_vec
+    je near .get_rm_vec
     cmp ax, 0x0201
-    je .set_rm_vec
+    je near .set_rm_vec
     cmp ax, 0x0202
-    je .get_exc_vec
+    je near .get_exc_vec
     cmp ax, 0x0203
-    je .set_exc_vec
+    je near .set_exc_vec
     cmp ax, 0x0204
-    je .get_pm_vec
+    je near .get_pm_vec
     cmp ax, 0x0205
-    je .set_pm_vec
+    je near .set_pm_vec
     cmp ax, 0x0300
-    je .sim_rm_int
+    je near .sim_rm_int
+    cmp ax, 0x0301
+    je near .call_rm_far
+    cmp ax, 0x0302
+    je near .call_rm_iret
     cmp ax, 0x0400
-    je .get_ver
+    je near .get_ver
     cmp ax, 0x0500
-    je .free_mem_info
+    je near .free_mem_info
     cmp ax, 0x0501
-    je .alloc_mem
+    je near .alloc_mem
     cmp ax, 0x0502
-    je .free_mem
+    je near .free_mem
+    cmp ax, 0x0503
+    je near .resize_mem
     cmp ax, 0x0600
     je .ok_noop
     cmp ax, 0x0601
@@ -1138,7 +1320,6 @@ dpmi_int31_handler32:
     shr ebx, 3
     cmp ebx, DPMI_GDT_ENTRIES
     jae .gd_err
-    movzx ecx, word [esp + 12]  ; Wait: ES is still client's ES! Get ES base!
     mov cx, es
     call dpmi_get_sel_base32    ; ECX = base of ES
     add ecx, edi
@@ -1197,15 +1378,13 @@ dpmi_int31_handler32:
     mov [ds:ebp + 0x10], edx
     mov word [ds:ebp + 0x20], 0
     mov byte [ds:0x000FFFF0 + dpmi_cur_rm_vec], 0x21
+    mov byte [ds:0x000FFFF0 + dpmi_rm_call_mode], 0
+    mov dword [ds:ebp + 0x2E], 0
     call dpmi_exec_rm_int_struct32
     test byte [ds:ebp + 0x20], 1
     jnz .dos_alloc_fail
-    mov bx, [ds:ebp + 0x1C]     ; Real-mode segment in BX -> return AX=seg, DX=selector!
-    push ebx
-    mov ax, 0x0002              ; Convert seg BX -> descriptor AX
-    pop ebx
     push word [ds:ebp + 0x1C]   ; Save RM seg
-    ; Inline allocate descriptor for RM segment BX
+    ; Allocate descriptor for RM segment [ebp + 0x1C]
     movzx edx, word [ds:ebp + 0x1C]
     shl edx, 4
     mov ecx, DPMI_FIRST_USER_IDX
@@ -1234,7 +1413,14 @@ dpmi_int31_handler32:
     clc
     ret
 .da_no_sel:
+    ; Free RM block if GDT descriptors were exhausted!
     pop ax
+    mov [ds:ebp + 0x22], ax
+    mov dword [ds:ebp + 0x1C], 0x00004900
+    mov word [ds:ebp + 0x20], 0
+    mov byte [ds:0x000FFFF0 + dpmi_cur_rm_vec], 0x21
+    mov byte [ds:0x000FFFF0 + dpmi_rm_call_mode], 0
+    call dpmi_exec_rm_int_struct32
     pop ebp
     pop ecx
     mov ax, 0x8011
@@ -1263,8 +1449,12 @@ dpmi_int31_handler32:
     mov dword [ds:ebp + 0x1C], 0x00004900
     mov [ds:ebp + 0x22], cx     ; ES = RM segment
     mov word [ds:ebp + 0x20], 0
+    mov dword [ds:ebp + 0x2E], 0
     mov byte [ds:0x000FFFF0 + dpmi_cur_rm_vec], 0x21
+    mov byte [ds:0x000FFFF0 + dpmi_rm_call_mode], 0
     call dpmi_exec_rm_int_struct32
+    test byte [ds:ebp + 0x20], 1
+    jnz .fd_err
     movzx ebx, dx
     shr ebx, 3
     cmp ebx, DPMI_FIRST_USER_IDX
@@ -1272,10 +1462,72 @@ dpmi_int31_handler32:
     cmp ebx, DPMI_GDT_ENTRIES
     jae .fd_out
     mov byte [ds:0x000FFFF0 + dpmi_desc_used + ebx], 0
+    mov dword [ds:0x000FFFF0 + dpmi_gdt + ebx*8 + 0], 0
+    mov dword [ds:0x000FFFF0 + dpmi_gdt + ebx*8 + 4], 0
 .fd_out:
     pop ebp
     pop ecx
     pop ebx
+    pop ds
+    clc
+    ret
+.fd_err:
+    mov ax, [ds:ebp + 0x1C]
+    pop ebp
+    pop ecx
+    pop ebx
+    pop ds
+    stc
+    ret
+
+; --- 0102h: Resize DOS Memory Block (BX = new paras, DX = selector) ---
+.resize_dos:
+    push ecx
+    push ebp
+    mov cx, dx
+    call dpmi_get_sel_base32
+    shr ecx, 4
+    mov ebp, [ds:0x000FFFF0 + dpmi_rm_buf_phys]
+    add ebp, 0x0A00
+    mov dword [ds:ebp + 0x1C], 0x00004A00
+    movzx eax, bx
+    mov [ds:ebp + 0x10], eax    ; BX = new paras
+    mov [ds:ebp + 0x22], cx     ; ES = RM segment
+    mov word [ds:ebp + 0x20], 0
+    mov dword [ds:ebp + 0x2E], 0
+    mov byte [ds:0x000FFFF0 + dpmi_cur_rm_vec], 0x21
+    mov byte [ds:0x000FFFF0 + dpmi_rm_call_mode], 0
+    call dpmi_exec_rm_int_struct32
+    test byte [ds:ebp + 0x20], 1
+    jnz .dos_alloc_fail
+    ; Update descriptor limit for DX
+    push ebx
+    movzx ecx, bx
+    shl ecx, 4
+    jz .rd_zero_lim
+    dec ecx
+.rd_zero_lim:
+    movzx ebx, dx
+    shr ebx, 3
+    cmp ebx, DPMI_FIRST_USER_IDX
+    jb .rd_done
+    cmp ebx, DPMI_GDT_ENTRIES
+    jae .rd_done
+    xor al, al
+    cmp ecx, 0x000FFFFF
+    jbe .rd_bgran
+    shr ecx, 12
+    mov al, 0x80
+.rd_bgran:
+    mov [ds:0x000FFFF0 + dpmi_gdt + ebx*8 + 0], cx
+    shr ecx, 16
+    and cl, 0x0F
+    or al, cl
+    mov [ds:0x000FFFF0 + dpmi_gdt + ebx*8 + 6], al
+.rd_done:
+    pop ebx
+    pop ebp
+    pop ecx
     pop ds
     clc
     ret
@@ -1301,8 +1553,42 @@ dpmi_int31_handler32:
     clc
     ret
 
-; --- 0202h..0205h: Get / Set Exception & Protected-Mode Interrupt Vectors ---
+; --- 0202h..0205h: Get / Set Exception (00h..1Fh) & PM Interrupt (00h..FFh) Vectors ---
 .get_exc_vec:
+    cmp bl, 32
+    jae .exc_bad_vec
+    push ebx
+    push eax
+    movzx ebx, bl
+    mov eax, [ds:0x000FFFF0 + dpmi_idtr_base]
+    mov edx, [ds:eax + 0x2000 + ebx*8 + 0]
+    mov cx,  [ds:eax + 0x2000 + ebx*8 + 4]
+    pop eax
+    pop ebx
+    pop ds
+    clc
+    ret
+.exc_bad_vec:
+    mov ax, 0x8021
+    pop ds
+    stc
+    ret
+
+.set_exc_vec:
+    cmp bl, 32
+    jae .exc_bad_vec
+    push ebx
+    push eax
+    movzx ebx, bl
+    mov eax, [ds:0x000FFFF0 + dpmi_idtr_base]
+    mov [ds:eax + 0x2000 + ebx*8 + 0], edx
+    mov [ds:eax + 0x2000 + ebx*8 + 4], cx
+    pop eax
+    pop ebx
+    pop ds
+    clc
+    ret
+
 .get_pm_vec:
     push ebx
     push eax
@@ -1316,7 +1602,6 @@ dpmi_int31_handler32:
     clc
     ret
 
-.set_exc_vec:
 .set_pm_vec:
     push ebx
     push eax
@@ -1330,14 +1615,22 @@ dpmi_int31_handler32:
     clc
     ret
 
-; --- 0300h: Simulate Real-Mode Interrupt (BL = vec, ES:EDI = 50-byte RM Call Struct!) ---
+; --- 0300h..0302h: Simulate Real-Mode Interrupt / Far Call / IRET Call ---
 .sim_rm_int:
+    mov byte [ds:0x000FFFF0 + dpmi_rm_call_mode], 0
+    mov [ds:0x000FFFF0 + dpmi_cur_rm_vec], bl
+    jmp short .exec_caller_rm_struct
+.call_rm_far:
+    mov byte [ds:0x000FFFF0 + dpmi_rm_call_mode], 1
+    jmp short .exec_caller_rm_struct
+.call_rm_iret:
+    mov byte [ds:0x000FFFF0 + dpmi_rm_call_mode], 2
+.exec_caller_rm_struct:
     push ecx
     push ebp
     mov cx, es
     call dpmi_get_sel_base32
     lea ebp, [ecx + edi]        ; EBP = 32-bit linear/physical addr of caller's RM struct!
-    mov [ds:0x000FFFF0 + dpmi_cur_rm_vec], bl
     call dpmi_exec_rm_int_struct32
     pop ebp
     pop ecx
@@ -1444,12 +1737,14 @@ dpmi_int31_handler32:
     add ebx, eax
     mov byte [ds:0x000FFFF0 + xms_handles + ebp + 0], 2
     mov byte [ds:0x000FFFF0 + xms_handles + ebp + 1], 0
+    mov word [ds:0x000FFFF0 + xms_handles + ebp + 2], 0
     mov [ds:0x000FFFF0 + xms_handles + ebp + 4], ebx
     mov [ds:0x000FFFF0 + xms_handles + ebp + 8], edx
     mov [ds:0x000FFFF0 + xms_handles + ecx + 8], eax
 .am_exact:
     mov byte [ds:0x000FFFF0 + xms_handles + ecx + 0], 1
     mov byte [ds:0x000FFFF0 + xms_handles + ecx + 1], 1
+    mov word [ds:0x000FFFF0 + xms_handles + ecx + 2], 1 ; Tag as DPMI-owned for auto-cleanup on exit!
     mov eax, [ds:0x000FFFF0 + xms_handles + ecx + 4]
     shl eax, 10                 ; Linear = Physical byte address!
     shr ecx, 4
@@ -1476,6 +1771,8 @@ dpmi_int31_handler32:
 
 .free_mem:
     ; SI:DI = handle (1..MAX_XMS_HANDLES)
+    test si, si
+    jnz .fm_bad_no_pop
     push ecx
     movzx ecx, di
     dec ecx
@@ -1486,12 +1783,175 @@ dpmi_int31_handler32:
     jne .fm_bad
     mov byte [ds:0x000FFFF0 + xms_handles + ecx + 0], 2
     mov byte [ds:0x000FFFF0 + xms_handles + ecx + 1], 0
+    mov word [ds:0x000FFFF0 + xms_handles + ecx + 2], 0
+    call dpmi_coalesce_xms32
     pop ecx
     pop ds
     clc
     ret
 .fm_bad:
     pop ecx
+.fm_bad_no_pop:
+    mov ax, 0x8023
+    pop ds
+    stc
+    ret
+
+; --- 0503h: Resize Extended Memory Block (BX:CX = new bytes, SI:DI = handle) ---
+.resize_mem:
+    test si, si
+    jnz .fm_bad_no_pop
+    push eax
+    push edx
+    push ebp
+    mov ax, bx
+    shl eax, 16
+    mov ax, cx                  ; EAX = requested byte size
+    add eax, 1023
+    shr eax, 10                 ; EAX = new size in KB
+    jz .rm_val_err
+
+    movzx ecx, di
+    dec ecx
+    cmp ecx, MAX_XMS_HANDLES
+    jae .rm_hdl_err
+    shl ecx, 4
+    cmp byte [ds:0x000FFFF0 + xms_handles + ecx], 1
+    jne .rm_hdl_err
+
+    call dpmi_coalesce_xms32
+    mov edx, [ds:0x000FFFF0 + xms_handles + ecx + 8] ; Old size KB
+    cmp eax, edx
+    je .rm_same
+    ja .rm_grow
+
+    ; Shrink in place: split surplus into free block if empty slot exists
+    sub edx, eax
+    xor ebp, ebp
+.rm_sh_emp:
+    cmp ebp, (MAX_XMS_HANDLES * 16)
+    jae .rm_same
+    cmp byte [ds:0x000FFFF0 + xms_handles + ebp], 0
+    je .rm_sh_split
+    add ebp, 16
+    jmp .rm_sh_emp
+.rm_sh_split:
+    mov ebx, [ds:0x000FFFF0 + xms_handles + ecx + 4]
+    add ebx, eax
+    mov byte [ds:0x000FFFF0 + xms_handles + ebp + 0], 2
+    mov byte [ds:0x000FFFF0 + xms_handles + ebp + 1], 0
+    mov word [ds:0x000FFFF0 + xms_handles + ebp + 2], 0
+    mov [ds:0x000FFFF0 + xms_handles + ebp + 4], ebx
+    mov [ds:0x000FFFF0 + xms_handles + ebp + 8], edx
+    mov [ds:0x000FFFF0 + xms_handles + ecx + 8], eax
+    call dpmi_coalesce_xms32
+    jmp .rm_same
+
+.rm_grow:
+    ; Allocate a new block of EAX KB, copy old bytes, free old block!
+    push ecx                    ; Save old slot offset
+    push eax                    ; Save new KB
+    xor ebp, ebp
+.rm_fnd:
+    cmp ebp, (MAX_XMS_HANDLES * 16)
+    jae .rm_oom_pop2
+    cmp byte [ds:0x000FFFF0 + xms_handles + ebp], 2
+    jne .rm_fnd_nx
+    cmp [ds:0x000FFFF0 + xms_handles + ebp + 8], eax
+    jae .rm_fnd_ok
+.rm_fnd_nx:
+    add ebp, 16
+    jmp .rm_fnd
+.rm_fnd_ok:
+    mov edx, [ds:0x000FFFF0 + xms_handles + ebp + 8]
+    cmp edx, eax
+    je .rm_g_exact
+    xor ebx, ebx
+.rm_g_emp:
+    cmp ebx, (MAX_XMS_HANDLES * 16)
+    jae .rm_oom_pop2
+    cmp byte [ds:0x000FFFF0 + xms_handles + ebx], 0
+    je .rm_g_split
+    add ebx, 16
+    jmp .rm_g_emp
+.rm_g_split:
+    sub edx, eax
+    mov ecx, [ds:0x000FFFF0 + xms_handles + ebp + 4]
+    add ecx, eax
+    mov byte [ds:0x000FFFF0 + xms_handles + ebx + 0], 2
+    mov byte [ds:0x000FFFF0 + xms_handles + ebx + 1], 0
+    mov word [ds:0x000FFFF0 + xms_handles + ebx + 2], 0
+    mov [ds:0x000FFFF0 + xms_handles + ebx + 4], ecx
+    mov [ds:0x000FFFF0 + xms_handles + ebx + 8], edx
+    mov [ds:0x000FFFF0 + xms_handles + ebp + 8], eax
+.rm_g_exact:
+    mov byte [ds:0x000FFFF0 + xms_handles + ebp + 0], 1
+    mov byte [ds:0x000FFFF0 + xms_handles + ebp + 1], 1
+    mov word [ds:0x000FFFF0 + xms_handles + ebp + 2], 1
+    pop eax                     ; New KB
+    pop ecx                     ; Old slot offset
+
+    ; Copy old_kb * 1024 bytes from old base to new base (32-bit flat ES=DS=SEL_FLAT_DS32!)
+    push es
+    push esi
+    push edi
+    mov bx, ds
+    mov es, bx
+    mov esi, [ds:0x000FFFF0 + xms_handles + ecx + 4]
+    shl esi, 10
+    mov edi, [ds:0x000FFFF0 + xms_handles + ebp + 4]
+    shl edi, 10
+    mov edx, [ds:0x000FFFF0 + xms_handles + ecx + 8]
+    shl edx, 8                  ; KB * 256 dwords = KB * 1024 bytes
+    push ecx
+    mov ecx, edx
+    cld
+    rep movsd
+    pop ecx
+    pop edi
+    pop esi
+    pop es
+
+    ; Free old slot ECX and coalesce; return new handle EBP
+    mov byte [ds:0x000FFFF0 + xms_handles + ecx + 0], 2
+    mov byte [ds:0x000FFFF0 + xms_handles + ecx + 1], 0
+    mov word [ds:0x000FFFF0 + xms_handles + ecx + 2], 0
+    mov ecx, ebp
+    call dpmi_coalesce_xms32
+
+.rm_same:
+    mov eax, [ds:0x000FFFF0 + xms_handles + ecx + 4]
+    shl eax, 10
+    shr ecx, 4
+    inc ecx
+    xor esi, esi
+    mov edi, ecx
+    pop ebp
+    pop edx
+    mov cx, ax
+    shr eax, 16
+    mov bx, ax
+    pop eax
+    pop ds
+    clc
+    ret
+
+.rm_oom_pop2:
+    pop eax
+    pop ecx
+    jmp .am_err
+.rm_val_err:
+    pop ebp
+    pop edx
+    pop eax
+    mov ax, 0x8021
+    pop ds
+    stc
+    ret
+.rm_hdl_err:
+    pop ebp
+    pop edx
+    pop eax
     mov ax, 0x8023
     pop ds
     stc
@@ -1506,28 +1966,382 @@ dpmi_int31_handler32:
     ret
 
 ; --- 0900h..0902h: Virtual Interrupt State ---
+; Stack inside dpmi_int31_handler32: [ESP+0]=DS(4), [ESP+4]=ret_EIP(4),
+; [ESP+8]=client_EIP(4), [ESP+12]=client_CS(4), [ESP+16]=client_EFLAGS(4)!
+; IF is bit 9 of EFLAGS = bit 1 (0x02) of byte [ESP + 17]!
 .vint_dis:
-    mov al, [esp + 4 + 8 + 1]   ; Caller EFLAGS byte 1 (IF = bit 1 = 0x02)
+    mov al, [esp + 17]
     shr al, 1
     and al, 1
-    and byte [esp + 4 + 8 + 1], ~0x02
+    and byte [esp + 17], ~0x02
     pop ds
     clc
     ret
 .vint_en:
-    mov al, [esp + 4 + 8 + 1]
+    mov al, [esp + 17]
     shr al, 1
     and al, 1
-    or byte [esp + 4 + 8 + 1], 0x02
+    or byte [esp + 17], 0x02
     pop ds
     clc
     ret
 .vint_get:
-    mov al, [esp + 4 + 8 + 1]
+    mov al, [esp + 17]
     shr al, 1
     and al, 1
     pop ds
     clc
+    ret
+
+; Coalesces adjacent free XMS pool blocks (state == 2) from 32-bit Protected Mode (DS = SEL_FLAT_DS32)
+dpmi_coalesce_xms32:
+    pushad
+    xor esi, esi
+.outer:
+    cmp esi, (MAX_XMS_HANDLES * 16)
+    jae .done
+    cmp byte [ds:0x000FFFF0 + xms_handles + esi], 2
+    jne .nx_o
+    mov eax, [ds:0x000FFFF0 + xms_handles + esi + 4]
+    add eax, [ds:0x000FFFF0 + xms_handles + esi + 8]
+    xor edi, edi
+.inner:
+    cmp edi, (MAX_XMS_HANDLES * 16)
+    jae .nx_o
+    cmp edi, esi
+    je .nx_i
+    cmp byte [ds:0x000FFFF0 + xms_handles + edi], 2
+    jne .nx_i
+    cmp [ds:0x000FFFF0 + xms_handles + edi + 4], eax
+    jne .nx_i
+    mov ebx, [ds:0x000FFFF0 + xms_handles + edi + 8]
+    add [ds:0x000FFFF0 + xms_handles + esi + 8], ebx
+    mov byte [ds:0x000FFFF0 + xms_handles + edi], 0
+    xor esi, esi
+    jmp .outer
+.nx_i:
+    add edi, 16
+    jmp .inner
+.nx_o:
+    add esi, 16
+    jmp .outer
+.done:
+    popad
+    ret
+
+; Translates 32-bit PM DS:EDX / DS:ESI / ES:EDI pointers for INT 21h reflection!
+; Supports BOTH <1 MB 32-bit flat offsets AND >1 MB XMS/DPMI heap pointers via
+; the 512-byte bounce window at [dpmi_rm_stack_seg : 0x0000]!
+; In: DS = ES = SEL_FLAT_DS32, EBP -> 50-byte RM Call Struct, [ESP+4..] = reflect stack:
+;     Caller reflect stack offsets (+4 for our return EIP):
+;     saved PM ES = [ESP + 4 + 8], saved PM DS = [ESP + 4 + 12]
+dpmi_int21_reflect_with_xlat32:
+    mov eax, [ds:ebp + 0x1C]    ; Client EAX (AH = DOS function)
+    cmp ah, 0x3F
+    je near .rw_bounce_3f
+    cmp ah, 0x40
+    je near .rw_bounce_40
+    cmp ah, 0x09
+    je near .dollar_xlat
+    cmp ah, 0x1A
+    je .ds_edx_low_only
+    cmp ah, 0x4E
+    je .asciiz_edx_xlat
+    cmp ah, 0x39
+    jb .plain_int21
+    cmp ah, 0x3D
+    jbe .asciiz_edx_xlat
+    cmp ah, 0x41
+    je .asciiz_edx_xlat
+    cmp ah, 0x43
+    je .asciiz_edx_xlat
+    cmp ah, 0x5B
+    je .asciiz_edx_xlat
+    cmp ah, 0x6C
+    je .asciiz_esi_xlat
+    cmp ah, 0x56
+    je .rename_xlat
+
+.plain_int21:
+    call dpmi_exec_rm_int_struct32
+    ret
+
+.ds_edx_low_only:
+    mov cx, [esp + 4 + 12]      ; Client PM DS
+    call dpmi_get_sel_base32
+    add ecx, [ds:ebp + 0x14]    ; Linear = base(DS) + EDX
+    cmp ecx, 0x00100000
+    jae .plain_int21
+    mov eax, ecx
+    shr eax, 4
+    mov [ds:ebp + 0x24], ax
+    and ecx, 0x000F
+    mov eax, [ds:ebp + 0x14]    ; Save original 32-bit EDX
+    push eax
+    mov [ds:ebp + 0x14], ecx
+    call dpmi_exec_rm_int_struct32
+    pop dword [ds:ebp + 0x14]
+    ret
+
+.asciiz_edx_xlat:
+    ; Copy up to 128-byte ASCIIZ path from linear(PM_DS:EDX) into [dpmi_rm_stack_seg:0000]
+    mov cx, [esp + 4 + 12]
+    call dpmi_get_sel_base32
+    mov esi, ecx
+    add esi, [ds:ebp + 0x14]
+    movzx edi, word [ds:0x000FFFF0 + dpmi_rm_stack_seg]
+    mov ax, di
+    mov [ds:ebp + 0x24], ax
+    shl edi, 4
+    mov ecx, 127
+    cld
+.az_cp:
+    lodsb
+    stosb
+    test al, al
+    jz .az_go
+    loop .az_cp
+    mov byte [es:edi], 0
+.az_go:
+    push dword [ds:ebp + 0x14]
+    mov dword [ds:ebp + 0x14], 0
+    call dpmi_exec_rm_int_struct32
+    pop dword [ds:ebp + 0x14]
+    ret
+
+.asciiz_esi_xlat:
+    mov cx, [esp + 4 + 12]
+    call dpmi_get_sel_base32
+    mov esi, ecx
+    add esi, [ds:ebp + 0x04]
+    movzx edi, word [ds:0x000FFFF0 + dpmi_rm_stack_seg]
+    mov ax, di
+    mov [ds:ebp + 0x24], ax
+    shl edi, 4
+    mov ecx, 127
+    cld
+.az_si_cp:
+    lodsb
+    stosb
+    test al, al
+    jz .az_si_go
+    loop .az_si_cp
+    mov byte [es:edi], 0
+.az_si_go:
+    push dword [ds:ebp + 0x04]
+    mov dword [ds:ebp + 0x04], 0
+    call dpmi_exec_rm_int_struct32
+    pop dword [ds:ebp + 0x04]
+    ret
+
+.rename_xlat:
+    ; Copy old path (DS:EDX) to +0x0000 and new path (ES:EDI) to +0x0080 in dpmi_rm_stack_seg!
+    mov cx, [esp + 4 + 12]
+    call dpmi_get_sel_base32
+    mov esi, ecx
+    add esi, [ds:ebp + 0x14]
+    movzx edi, word [ds:0x000FFFF0 + dpmi_rm_stack_seg]
+    mov ax, di
+    mov [ds:ebp + 0x24], ax
+    mov [ds:ebp + 0x22], ax
+    shl edi, 4
+    push edi
+    mov ecx, 127
+    cld
+.rn_c1:
+    lodsb
+    stosb
+    test al, al
+    jz .rn_p2
+    loop .rn_c1
+    mov byte [es:edi], 0
+.rn_p2:
+    pop edi
+    add edi, 0x0080
+    mov cx, [esp + 4 + 8]       ; Client PM ES
+    call dpmi_get_sel_base32
+    mov esi, ecx
+    add esi, [ds:ebp + 0x00]
+    mov ecx, 127
+.rn_c2:
+    lodsb
+    stosb
+    test al, al
+    jz .rn_go
+    loop .rn_c2
+    mov byte [es:edi], 0
+.rn_go:
+    push dword [ds:ebp + 0x14]
+    push dword [ds:ebp + 0x00]
+    mov dword [ds:ebp + 0x14], 0x0000
+    mov dword [ds:ebp + 0x00], 0x0080
+    call dpmi_exec_rm_int_struct32
+    pop dword [ds:ebp + 0x00]
+    pop dword [ds:ebp + 0x14]
+    ret
+
+.dollar_xlat:
+    ; Print '$'-terminated string from any 32-bit linear address in 256B chunks
+    mov cx, [esp + 4 + 12]
+    call dpmi_get_sel_base32
+    mov esi, ecx
+    add esi, [ds:ebp + 0x14]
+    push dword [ds:ebp + 0x14]
+.dl_chunk:
+    movzx edi, word [ds:0x000FFFF0 + dpmi_rm_stack_seg]
+    mov [ds:ebp + 0x24], di
+    shl edi, 4
+    mov ecx, 255
+    xor dl, dl
+    cld
+.dl_cp:
+    lodsb
+    cmp al, '$'
+    je .dl_hit_end
+    stosb
+    loop .dl_cp
+    jmp short .dl_emit
+.dl_hit_end:
+    mov dl, 1
+.dl_emit:
+    mov byte [es:edi], '$'
+    mov dword [ds:ebp + 0x14], 0
+    mov dword [ds:ebp + 0x1C], 0x00000900
+    push esi
+    push edx
+    call dpmi_exec_rm_int_struct32
+    pop edx
+    pop esi
+    test dl, dl
+    jz .dl_chunk
+    pop dword [ds:ebp + 0x14]
+    ret
+
+.rw_bounce_3f:
+    ; AH=3Fh Read: CX (16-bit DOS count, or 0) bytes into linear(PM_DS:EDX), 512B bounce chunks!
+    mov cx, [esp + 4 + 12]
+    call dpmi_get_sel_base32
+    mov edi, ecx
+    add edi, [ds:ebp + 0x14]    ; EDI = 32-bit destination linear address
+    movzx ebx, word [ds:ebp + 0x18] ; Remaining bytes (16-bit CX, standard INT 21h 3Fh)
+    push dword [ds:ebp + 0x14]
+    push dword [ds:ebp + 0x18]
+    xor esi, esi                ; ESI = total bytes read
+    test ebx, ebx
+    jz .r3f_zero
+.r3f_lp:
+    mov ecx, 512
+    cmp ebx, ecx
+    jae .r3f_sz
+    mov ecx, ebx
+.r3f_sz:
+    movzx eax, word [ds:0x000FFFF0 + dpmi_rm_stack_seg]
+    mov [ds:ebp + 0x24], ax
+    mov dword [ds:ebp + 0x14], 0
+    mov [ds:ebp + 0x18], ecx
+    mov word [ds:ebp + 0x1C], 0x3F00
+    and word [ds:ebp + 0x20], ~1
+    push ebx
+    push ecx
+    push esi
+    push edi
+    call dpmi_exec_rm_int_struct32
+    pop edi
+    pop esi
+    pop ecx
+    pop ebx
+    test byte [ds:ebp + 0x20], 1
+    jnz .r3f_out
+    movzx eax, word [ds:ebp + 0x1C]
+    test eax, eax
+    jz .r3f_done_ok
+    ; Copy EAX bytes from [dpmi_rm_stack_seg:0000] to [EDI]
+    push ecx
+    push esi
+    movzx esi, word [ds:0x000FFFF0 + dpmi_rm_stack_seg]
+    shl esi, 4
+    mov ecx, eax
+    cld
+    rep movsb                   ; Advances EDI by EAX!
+    pop esi
+    pop ecx
+    add esi, eax
+    sub ebx, eax
+    jz .r3f_done_ok
+    cmp eax, ecx
+    je .r3f_lp
+.r3f_done_ok:
+    mov [ds:ebp + 0x1C], si
+    and word [ds:ebp + 0x20], ~1
+    jmp short .r3f_out
+.r3f_zero:
+    mov word [ds:ebp + 0x1C], 0
+    and word [ds:ebp + 0x20], ~1
+.r3f_out:
+    pop dword [ds:ebp + 0x18]
+    pop dword [ds:ebp + 0x14]
+    ret
+
+.rw_bounce_40:
+    ; AH=40h Write: CX bytes from linear(PM_DS:EDX), 512B bounce chunks (handles CX=0 truncate too!)
+    mov cx, [esp + 4 + 12]
+    call dpmi_get_sel_base32
+    mov esi, ecx
+    add esi, [ds:ebp + 0x14]    ; ESI = 32-bit source linear address
+    movzx ebx, word [ds:ebp + 0x18]
+    push dword [ds:ebp + 0x14]
+    push dword [ds:ebp + 0x18]
+    xor edx, edx                ; EDX = total bytes written
+    test ebx, ebx
+    jnz .w40_lp
+    ; CX == 0: truncate file at current offset!
+    mov word [ds:ebp + 0x18], 0
+    mov word [ds:ebp + 0x1C], 0x4000
+    and word [ds:ebp + 0x20], ~1
+    call dpmi_exec_rm_int_struct32
+    jmp short .w40_out
+.w40_lp:
+    mov ecx, 512
+    cmp ebx, ecx
+    jae .w40_sz
+    mov ecx, ebx
+.w40_sz:
+    push ecx
+    push edi
+    movzx edi, word [ds:0x000FFFF0 + dpmi_rm_stack_seg]
+    mov [ds:ebp + 0x24], di
+    shl edi, 4
+    cld
+    rep movsb                   ; Advances ESI by chunk size!
+    pop edi
+    pop ecx
+    mov dword [ds:ebp + 0x14], 0
+    mov [ds:ebp + 0x18], ecx
+    mov word [ds:ebp + 0x1C], 0x4000
+    and word [ds:ebp + 0x20], ~1
+    push ebx
+    push ecx
+    push edx
+    push esi
+    call dpmi_exec_rm_int_struct32
+    pop esi
+    pop edx
+    pop ecx
+    pop ebx
+    test byte [ds:ebp + 0x20], 1
+    jnz .w40_out
+    movzx eax, word [ds:ebp + 0x1C]
+    add edx, eax
+    sub ebx, eax
+    jz .w40_done_ok
+    cmp eax, ecx
+    je .w40_lp
+.w40_done_ok:
+    mov [ds:ebp + 0x1C], dx
+    and word [ds:ebp + 0x20], ~1
+.w40_out:
+    pop dword [ds:ebp + 0x18]
+    pop dword [ds:ebp + 0x14]
     ret
 
 ; Helper: CX = selector -> ECX = 32-bit segment base (DS must be SEL_FLAT_DS32)
@@ -1595,6 +2409,11 @@ hma_seg_const       dw HMA_SEG
 dpmi_rm_stack_seg   dw 0
 dpmi_active         db 0
 dpmi_cur_rm_vec     db 0
+dpmi_rm_call_mode   db 0
+                    db 0
+dpmi_saved_host_ss  dw 0
+dpmi_saved_host_sp  dw 0
+dpmi_ret_fl         dw 0
 dpmi_nest_depth     dw 0
 dpmi_client_flags   dw 0
 dpmi_entry_ip       dw 0
@@ -1616,6 +2435,8 @@ dpmi_rm_buf_phys    dd 0
 dpmi_host_esp_top   dd 0
 dpmi_stubs_phys     dd 0
 dpmi_tmp_esp        dd 0
+dpmi_ret_eax        dd 0
+dpmi_ret_ebx        dd 0
 dpmi_tmp_ss         dw 0
 dpmi_struct_phys    dd 0
 dpmi_jmp_off32      dd 0

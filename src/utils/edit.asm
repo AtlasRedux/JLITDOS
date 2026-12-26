@@ -20,11 +20,14 @@
 [BITS 16]
 [ORG 0x0100]
 
+%include "dos_defs.inc"
+
 %define EDIT_BUF        0x1800
 %define MAX_BUF         49152
 %define SAVE_BUF        0xD800
 %define SAVE_BUF_SZ     512
 %define EDIT_STACK_TOP  0x1400
+%define EDIT_MIN_PARAS  ((SAVE_BUF + SAVE_BUF_SZ + 15) >> 4)
 
 %define ATTR_BAR        0x70        ; Black on Light Gray (top/bottom bars)
 %define ATTR_TEXT       0x1F        ; Bright White on Blue (editor canvas)
@@ -32,6 +35,20 @@
 %define VIS_ROWS        23          ; Rows 1..23
 
 start:
+    cld
+    mov ax, cs
+    dec ax
+    mov es, ax
+    cmp word [es:MCB_SIZE], EDIT_MIN_PARAS
+    jae .mcb_ok
+    push cs
+    pop ds
+    mov dx, msg_oom_dos
+    mov ah, 0x09
+    int 0x21
+    mov ax, 0x4C08
+    int 0x21
+.mcb_ok:
     mov sp, EDIT_STACK_TOP
     push cs
     pop ds
@@ -106,8 +123,21 @@ start:
     je .do_pgup
     cmp ah, 0x51                ; PgDn
     je .do_pgdn
+    cmp ah, 0x77                ; Ctrl+Home
+    je .do_ctrl_home
+    cmp ah, 0x75                ; Ctrl+End
+    je .do_ctrl_end
     cmp ah, 0x53                ; Delete
     je .do_del
+    jmp .main_loop
+
+.do_ctrl_home:
+    mov word [cursor_pos], 0
+    jmp .main_loop
+
+.do_ctrl_end:
+    mov ax, [buf_len]
+    mov [cursor_pos], ax
     jmp .main_loop
 
 .do_left:
@@ -285,7 +315,7 @@ load_file:
     mov ax, 0x3D00              ; Open existing read-only
     mov dx, filename_buf
     int 0x21
-    jc .new_file
+    jc .open_failed
     mov bx, ax                  ; BX = handle
 
     mov di, EDIT_BUF
@@ -295,7 +325,7 @@ load_file:
     mov cx, SAVE_BUF_SZ
     mov dx, SAVE_BUF
     int 0x21
-    jc .rd_done
+    jc .rd_err
     test ax, ax
     jz .rd_done
     mov cx, ax
@@ -312,6 +342,10 @@ load_file:
     loop .norm_lp
     jmp .rd_lp
 
+.rd_err:
+    mov word [status_ptr], msg_load_err
+    mov byte [status_attr], ATTR_ALERT
+    jmp .rd_done
 .rd_trunc:
     mov word [status_ptr], msg_truncated
     mov byte [status_attr], ATTR_ALERT
@@ -321,6 +355,12 @@ load_file:
     mov [buf_len], bp
     ret
 
+.open_failed:
+    cmp ax, ERR_FILE_NOT_FOUND
+    je .new_file
+    mov word [status_ptr], msg_load_err
+    mov byte [status_attr], ATTR_ALERT
+    ret
 .new_file:
     mov word [status_ptr], msg_new_file
     mov byte [status_attr], ATTR_BAR
@@ -391,14 +431,17 @@ save_file:
 .flush_chunk:
     push cx
     push si
+    push dx                     ; Save exact byte count to verify full write!
     mov ah, 0x40
     mov cx, dx
     mov dx, SAVE_BUF
     int 0x21
+    pop dx
     pop si
     pop cx
     jc .fc_err
-    cmp ax, dx                  ; Note: AX should match count, verify via CF
+    cmp ax, dx                  ; Catch disk-full short writes!
+    jne .fc_err
     mov di, SAVE_BUF
     xor dx, dx
     clc
@@ -629,11 +672,11 @@ render_screen:
     mov ah, ATTR_BAR
     call vga_puts
     mov si, filename_buf
-    call vga_puts
+    call vga_puts_hdr_clamped
     cmp byte [modified], 0
     je .no_mod
     mov si, msg_mod
-    call vga_puts
+    call vga_puts_hdr_clamped
 .no_mod:
     ; Right side of Row 0: "Ln XXXX Col XXX"
     mov di, 60 * 2
@@ -690,6 +733,10 @@ render_screen:
     mov al, [si]
     cmp al, 0x0A
     je .consume_nl
+    cmp al, 0x09
+    jne .put_ch
+    mov al, ' '
+.put_ch:
     stosw
     inc si
     loop .col_lp
@@ -754,6 +801,19 @@ vga_puts:
 .done:
     ret
 
+; Clamped header puts so long paths never overwrite "Ln XXXX Col XXX" at col 60
+vga_puts_hdr_clamped:
+.lp:
+    cmp di, 58 * 2
+    jae .done
+    lodsb
+    test al, al
+    jz .done
+    stosw
+    jmp .lp
+.done:
+    ret
+
 ; Writes unsigned 16-bit AX in decimal to ES:DI with attribute AH
 vga_put_u16:
     push bx
@@ -790,7 +850,9 @@ msg_col         db ' Col ', 0
 msg_help_bar    db 'F2/Ctrl+S:Save  Esc/Ctrl+Q:Quit  PgUp/PgDn  Home/End  Del/BkSp', 0
 msg_new_file    db 'New file (press F2 or Ctrl+S to save)', 0
 msg_saved_ok    db 'Saved OK!', 0
-msg_save_err    db 'Error saving file!', 0
+msg_save_err    db 'Error saving file (disk full or read-only)!', 0
+msg_load_err    db 'Error opening or reading path!', 0
+msg_oom_dos     db 'Insufficient memory for EDIT (requires 56 KB).', 13, 10, '$'
 msg_buf_full    db 'Buffer full (48 KB limit reached)', 0
 msg_truncated   db 'Warning: file truncated to 48 KB', 0
 msg_save_prompt db 'Save changes? (Y)es  (N)o  (Esc)Cancel', 0

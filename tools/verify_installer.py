@@ -16,6 +16,7 @@ Tests:
      standalone SYS.COM ("SYS C:" -> "System transferred").
 """
 
+import shutil
 import socket
 import subprocess
 import sys
@@ -25,8 +26,10 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 BUILD = ROOT / "build"
-QEMU = ROOT / "tools" / "qemu" / "qemu-system-i386.exe"
+_LOCAL_QEMU = ROOT / "tools" / "qemu" / "qemu-system-i386.exe"
+QEMU = _LOCAL_QEMU if _LOCAL_QEMU.exists() else Path(shutil.which("qemu-system-i386") or "qemu-system-i386")
 QSHARE = ROOT / "tools" / "qemu" / "share"
+QEMU_PREFIX = [str(QEMU)] + (["-L", str(QSHARE)] if QSHARE.exists() else [])
 
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "tools"))
@@ -84,8 +87,7 @@ def stage1_floppy_install_128mb() -> Path:
                 p.unlink()
 
     mon_port = 44481
-    cmd = [
-        str(QEMU), "-L", str(QSHARE),
+    cmd = QEMU_PREFIX + [
         "-M", "pc", "-m", "16M",
         "-fda", "build/jlitdos_setup_144m.img",
         "-drive", "file=build/blank_128m.img,format=raw,if=ide,index=0",
@@ -142,8 +144,7 @@ def stage1_floppy_install_128mb() -> Path:
 
 def stage2_boot_installed_128mb(hdd_path: Path):
     print(">>> [STAGE 2] Cold-booting freshly installed 128 MB HDD alone (-boot c, no floppy/ISO)...")
-    cmd = [
-        str(QEMU), "-L", str(QSHARE),
+    cmd = QEMU_PREFIX + [
         "-M", "pc", "-m", "16M",
         "-drive", f"file={hdd_path},format=raw,if=ide,index=0",
         "-boot", "c", "-nic", "none", "-vga", "std",
@@ -233,8 +234,7 @@ def stage3_eltorito_iso_and_sys_com():
         ser_log.unlink()
 
     mon_port = 44483
-    cmd = [
-        str(QEMU), "-L", str(QSHARE),
+    cmd = QEMU_PREFIX + [
         "-M", "pc", "-m", "16M",
         "-cdrom", "build/jlitdos_setup.iso",
         "-drive", "file=build/blank_32m_iso.img,format=raw,if=ide,index=0",

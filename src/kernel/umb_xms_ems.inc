@@ -107,6 +107,8 @@ pci_bios_read_dword_00:
     xor bx, bx
     call LOW_STUB_SEG:LS_CALL_INT1A
     jc .err
+    test ah, ah
+    jnz .err
     mov eax, ecx
     pop edi
     pop esi
@@ -126,7 +128,7 @@ pci_bios_read_dword_00:
     ret
 
 pci_bios_read_byte_00:
-    ; In: BX = register offset on Bus 0, Dev 0, Func 0 -> Out: AL = byte value (CF=0)
+    ; In: BX = register offset on Bus 0, Dev 0, Func 0 -> Out: AL = byte value (CF=0), CF=1 on err
     push ebx
     push ecx
     push edx
@@ -136,12 +138,24 @@ pci_bios_read_byte_00:
     xor bx, bx
     mov ax, 0xB108
     call LOW_STUB_SEG:LS_CALL_INT1A
+    jc .err_b
+    test ah, ah
+    jnz .err_b
     mov al, cl
     pop edi
     pop esi
     pop edx
     pop ecx
     pop ebx
+    clc
+    ret
+.err_b:
+    pop edi
+    pop esi
+    pop edx
+    pop ecx
+    pop ebx
+    stc
     ret
 
 pci_bios_write_byte_00:
@@ -245,7 +259,10 @@ init_hardware_umbs:
     shl ax, 5                   ; Convert 512B blocks -> paragraphs (* 32)
     mov cx, bx                  ; CX = rom_start_seg
     mov dx, bx
-    add dx, ax                  ; DX = rom_end_seg
+    add dx, ax                  ; DX = rom_end_seg (clamp on 16-bit overflow!)
+    jnc .rom_end_ok
+    mov dx, UMB_SCAN_END_SEG
+.rom_end_ok:
 
     ; Mark any overlapped 16 KB window i (0..9: C800h..EFFFh) as unusable (0)
     xor si, si
@@ -747,6 +764,7 @@ init_xms_manager:
 
 .check_dpmi_res:
     ; Reserve 256 KB for DPMI 0.9 host tables/stacks above EMS pool
+    mov dword [cs:dpmi_host_phys_kb], 0
     cmp eax, 512
     jb .store_xms
     mov [cs:dpmi_host_phys_kb], ebx
@@ -755,7 +773,12 @@ init_xms_manager:
 
 .store_xms:
     mov [ds:LS_XMS_TOTAL_KB], eax
-    mov [ds:LS_SYSVARS + 0x45], ax
+    mov ecx, eax
+    cmp ecx, 0xFFFF
+    jbe .sv45_ok
+    mov ecx, 0xFFFF
+.sv45_ok:
+    mov [ds:LS_SYSVARS + 0x45], cx
 
     ; Clear XMS handle table in HMA (preserve EAX = total free XMS KB!)
     push eax
@@ -818,13 +841,17 @@ hma_xms_dispatcher:
     cmp ah, 0x0D
     je .unlock_emb
     cmp ah, 0x0E
-    je .info_emb
+    je near .info_emb
+    cmp ah, 0x8E
+    je near .info_emb32
     cmp ah, 0x0F
-    je .realloc_emb
+    je near .realloc_emb
+    cmp ah, 0x8F
+    je near .realloc_emb32
     cmp ah, 0x10
-    je .req_umb
+    je near .req_umb
     cmp ah, 0x11
-    je .rel_umb
+    je near .rel_umb
     xor ax, ax
     mov bl, 0x80                ; Function not implemented
     retf
@@ -864,6 +891,10 @@ hma_xms_dispatcher:
     retf
 
 .qry_emb:
+    ; 16-bit XMS Query: preserve upper 16 bits of EAX & EDX!
+    push ecx
+    mov [cs:xms_tmp_eax], eax
+    mov [cs:xms_tmp_edx], edx
     call xms_calc_free_kb       ; EAX = largest free KB, EDX = total free KB
     cmp eax, 0xFFFF
     jbe .q16_max
@@ -873,6 +904,13 @@ hma_xms_dispatcher:
     jbe .q16_tot
     mov edx, 0xFFFF
 .q16_tot:
+    mov cx, ax
+    mov eax, [cs:xms_tmp_eax]
+    mov ax, cx
+    mov cx, dx
+    mov edx, [cs:xms_tmp_edx]
+    mov dx, cx
+    pop ecx
     xor bl, bl
     test dx, dx
     jnz .q16_ret
@@ -891,31 +929,47 @@ hma_xms_dispatcher:
     retf
 
 .alloc_emb:
+    mov [cs:xms_tmp_edx], edx
     movzx edx, dx
+    call .do_xms_alloc
+    push ax
+    mov ax, dx
+    mov edx, [cs:xms_tmp_edx]
+    mov dx, ax
+    pop ax
+    retf
+
 .alloc_emb32:
-    ; Allocate EDX KB from XMS pool; return handle in DX (1..MAX_XMS_HANDLES)
+    call .do_xms_alloc
+    retf
+
+.do_xms_alloc:
+    ; Allocate EDX KB from XMS pool; return handle in DX (1..MAX_XMS_HANDLES), AX=1/0, BL=err
     push si
     push di
     push ecx
     push ebx
+    mov [cs:xms_tmp_eax], eax
     call xms_alloc_block        ; In: EDX=size_kb -> Out: CF=0, DX=handle; CF=1, BL=err
     jc .alloc_fail
+    mov eax, [cs:xms_tmp_eax]
     pop ebx
     xor bl, bl
     pop ecx
     pop di
     pop si
     mov ax, 1
-    retf
+    ret
 .alloc_fail:
     mov al, bl
     pop ebx
     mov bl, al
+    mov eax, [cs:xms_tmp_eax]
     pop ecx
     pop di
     pop si
     xor ax, ax
-    retf
+    ret
 
 .free_emb:
     push si
@@ -933,21 +987,30 @@ hma_xms_dispatcher:
 .lock_emb:
     push si
     call xms_get_handle_ptr
-    jc .bad_handle_si
+    jc near .bad_handle_si
+    cmp byte [cs:si + 1], 0xFF
+    je .lock_ovf_si
     inc byte [cs:si + 1]
+    mov [cs:xms_tmp_eax], eax
     mov eax, [cs:si + 4]
     shl eax, 10                 ; Convert KB -> 32-bit physical byte address
     mov bx, ax
     shr eax, 16
     mov dx, ax                  ; DX:BX = 32-bit linear/physical locked address
+    mov eax, [cs:xms_tmp_eax]
     pop si
     mov ax, 1
+    retf
+.lock_ovf_si:
+    pop si
+    xor ax, ax
+    mov bl, 0xAC                ; Lock count overflow
     retf
 
 .unlock_emb:
     push si
     call xms_get_handle_ptr
-    jc .bad_handle_si
+    jc near .bad_handle_si
     cmp byte [cs:si + 1], 0
     je .not_locked_si
     dec byte [cs:si + 1]
@@ -964,27 +1027,65 @@ hma_xms_dispatcher:
 .info_emb:
     push si
     call xms_get_handle_ptr
-    jc .bad_handle_si
+    jc near .bad_handle_si
+    mov [cs:xms_tmp_edx], edx
     mov bh, [cs:si + 1]         ; Lock count
     call xms_count_free_handles ; BL = free handles
     mov edx, [cs:si + 8]
     cmp edx, 0xFFFF
     jbe .info_ok
-    mov dx, 0xFFFF
+    mov edx, 0xFFFF
 .info_ok:
+    mov ax, dx
+    mov edx, [cs:xms_tmp_edx]
+    mov dx, ax
+    pop si
+    mov ax, 1
+    retf
+
+.info_emb32:
+    ; XMS 3.0 AH=8Eh: BH = lock count, CX = free handles, EDX = 32-bit size_kb
+    push si
+    call xms_get_handle_ptr
+    jc near .bad_handle_si
+    push bx
+    call xms_count_free_handles ; BL = free handles
+    movzx cx, bl
+    pop bx
+    mov bh, [cs:si + 1]
+    xor bl, bl
+    mov edx, [cs:si + 8]
     pop si
     mov ax, 1
     retf
 
 .realloc_emb:
+    mov [cs:xms_tmp_ebx], ebx
+    movzx ebx, bx
+    call .do_xms_realloc
+    push ax
+    mov al, bl
+    mov ebx, [cs:xms_tmp_ebx]
+    mov bl, al
+    pop ax
+    retf
+
+.realloc_emb32:
+    call .do_xms_realloc
+    retf
+
+.do_xms_realloc:
+    ; DX = handle, EBX = new size in KB -> AX = 1 (BL=0) or AX = 0 (BL=error)
     push si
     push di
     push ecx
+    push edx
+    mov [cs:xms_tmp_eax], eax
+    call xms_coalesce_free
     call xms_get_handle_ptr
     jc .realloc_bad
     cmp byte [cs:si + 1], 0
     jne .realloc_locked
-    movzx ebx, bx
     cmp ebx, [cs:si + 8]
     ja .realloc_grow
     ; Shrinking in place: split remainder into free block if surplus > 0
@@ -998,6 +1099,7 @@ hma_xms_dispatcher:
     add eax, ebx
     mov byte [cs:di + 0], 2
     mov byte [cs:di + 1], 0
+    mov word [cs:di + 2], 0
     mov [cs:di + 4], eax
     mov [cs:di + 8], ecx
     mov [cs:si + 8], ebx
@@ -1005,29 +1107,112 @@ hma_xms_dispatcher:
     pop si
     call xms_coalesce_free
 .realloc_done:
+    mov eax, [cs:xms_tmp_eax]
+    pop edx
     pop ecx
     pop di
     pop si
     mov ax, 1
     xor bl, bl
-    retf
+    ret
+
 .realloc_grow:
+    ; 1. Check if immediately adjacent physical block is free and large enough to grow in-place!
+    mov ecx, ebx
+    sub ecx, [cs:si + 8]        ; ECX = additional KB needed
+    mov eax, [cs:si + 4]
+    add eax, [cs:si + 8]        ; EAX = current end_kb
+    mov di, xms_handles
+    mov dx, MAX_XMS_HANDLES
+.rg_adj_lp:
+    cmp byte [cs:di], 2
+    jne .rg_adj_nx
+    cmp [cs:di + 4], eax
+    jne .rg_adj_nx
+    cmp [cs:di + 8], ecx
+    jb .rg_move_alloc
+    ; Grow in-place from adjacent free block DI!
+    mov [cs:si + 8], ebx
+    add [cs:di + 4], ecx
+    sub [cs:di + 8], ecx
+    jnz .realloc_done
+    mov byte [cs:di + 0], 0     ; Exact fit consumed entire neighbor block
+    jmp short .realloc_done
+.rg_adj_nx:
+    add di, 16
+    dec dx
+    jnz .rg_adj_lp
+
+.rg_move_alloc:
+    ; 2. Allocate a new block of EBX KB, copy old data via copy_phys_32, swap into handle SI!
+    push si
+    push ebx
+    mov edx, ebx
+    call xms_alloc_block        ; Out: CF=0, DX = temp_handle (1-based), CS:SI = temp slot
+    mov di, si                  ; CS:DI = newly allocated slot
+    pop ebx
+    pop si                      ; CS:SI = caller's original handle slot
+    jc .realloc_oom
+
+    ; Copy old_size_kb * 1024 bytes from old base [si+4] to new base [di+4]
+    push esi
+    push edi
+    mov ecx, [cs:si + 8]
+    shl ecx, 10
+    jz .rg_after_copy
+    mov eax, [cs:si + 4]
+    shl eax, 10
+    mov edx, [cs:di + 4]
+    shl edx, 10
+    mov esi, eax
+    mov edi, edx
+    call copy_phys_32
+.rg_after_copy:
+    pop edi
+    pop esi
+
+    ; Swap bases/sizes so caller's handle ID (CS:SI) stays unchanged, and free temp slot DI!
+    mov eax, [cs:si + 4]
+    mov ecx, [cs:si + 8]
+    mov edx, [cs:di + 4]
+    mov [cs:si + 4], edx
+    mov [cs:si + 8], ebx
+    mov byte [cs:di + 0], 2     ; Old region becomes free pool block
+    mov byte [cs:di + 1], 0
+    mov word [cs:di + 2], 0
+    mov [cs:di + 4], eax
+    mov [cs:di + 8], ecx
+    call xms_coalesce_free
+    jmp .realloc_done
+
+.realloc_oom:
+    mov al, bl
+    mov eax, [cs:xms_tmp_eax]
+    mov bl, al
+    pop edx
     pop ecx
     pop di
     pop si
     xor ax, ax
-    mov bl, 0xA0
-    retf
+    ret
 .realloc_bad:
+    mov eax, [cs:xms_tmp_eax]
+    pop edx
     pop ecx
     pop di
     pop si
-    jmp .bad_handle
+    xor ax, ax
+    mov bl, 0xA2
+    ret
 .realloc_locked:
+    mov eax, [cs:xms_tmp_eax]
+    pop edx
     pop ecx
     pop di
     pop si
-    jmp .locked_err
+    xor ax, ax
+    mov bl, 0xAB
+    ret
 .bad_handle_si:
     pop si
     jmp .bad_handle
@@ -1084,24 +1269,35 @@ hma_xms_dispatcher:
     retf
 
 .rel_umb:
-    ; DX = segment of UMB to free
+    ; DX = segment of UMB to free (must belong to UMB MCB chain!)
+    push ds
     push es
+    mov ax, LOW_STUB_SEG
+    mov ds, ax
+    mov ax, [ds:LS_FIRST_UMB_SEG]
+    test ax, ax
+    jz .rel_bad
+    cmp dx, ax
+    jbe .rel_bad
+    cmp dx, 0xF000
+    jae .rel_bad
     mov ax, dx
     dec ax
+    call mcb_validate_seg
+    jc .rel_bad
     mov es, ax
-    cmp byte [es:MCB_TYPE], 'M'
-    je .rel_ok
-    cmp byte [es:MCB_TYPE], 'Z'
-    jne .rel_bad
-.rel_ok:
     mov word [es:MCB_OWNER], MCB_OWNER_FREE
+    mov dword [es:MCB_NAME], 0
+    mov dword [es:MCB_NAME + 4], 0
     call mcb_coalesce_umbs
     pop es
+    pop ds
     mov ax, 1
     xor bl, bl
     retf
 .rel_bad:
     pop es
+    pop ds
     xor ax, ax
     mov bl, 0xB2
     retf
@@ -1181,12 +1377,14 @@ xms_alloc_block:
     add ecx, edx                ; Remainder base KB
     mov byte [cs:di + 0], 2
     mov byte [cs:di + 1], 0
+    mov word [cs:di + 2], 0
     mov [cs:di + 4], ecx
     mov [cs:di + 8], eax
     mov [cs:si + 8], edx
 .exact:
     mov byte [cs:si + 0], 1     ; 1 = allocated
     mov byte [cs:si + 1], 0     ; lock_count = 0
+    mov word [cs:si + 2], 0     ; clear DPMI tag
     mov dx, bx                  ; Handle ID (1-based)
     clc
     ret
@@ -1293,20 +1491,23 @@ xms_coalesce_free:
 ; -----------------------------------------------------------------------------
 xms_move_memory:
     pushad
-    mov ecx, [ds:si + 0]        ; Byte length
+    mov bp, sp
+    mov ecx, [ds:si + 0]        ; Byte length (XMS spec: must be even!)
+    test cl, 1
+    jnz .bad_len
     jecxz .ok
 
-    ; Resolve Source 32-bit physical address -> EBX
+    ; Resolve Source 32-bit physical address -> EBX (validating offset + ECX <= block size!)
     mov dx, [ds:si + 4]
     mov eax, [ds:si + 6]
-    call xms_resolve_addr       ; Out: EAX = 32-bit phys addr
+    call xms_resolve_addr       ; Out: CF=0 -> EAX = 32-bit phys addr; CF=1 -> AL = err (0xA3/0xA4)
     jc .bad_src
     mov ebx, eax
 
     ; Resolve Destination 32-bit physical address -> EDI
     mov dx, [ds:si + 10]
     mov eax, [ds:si + 12]
-    call xms_resolve_addr
+    call xms_resolve_addr       ; Out: CF=0 -> EAX = 32-bit phys addr; CF=1 -> AL = 0xA3/0xA4
     jc .bad_dst
     mov edi, eax
     mov esi, ebx
@@ -1316,19 +1517,25 @@ xms_move_memory:
     popad
     clc
     ret
-.bad_src:
+.bad_len:
+    mov byte [ss:bp + 16], 0xA7 ; BL in pushad frame = 0xA7 (invalid length)
     popad
-    mov bl, 0xA3
+    stc
+    ret
+.bad_src:
+    mov [ss:bp + 16], al        ; BL = 0xA3 (bad src handle) or 0xA4 (bad src offset)
+    popad
     stc
     ret
 .bad_dst:
+    add al, 2                   ; Map 0xA3/0xA4 -> 0xA5 (bad dst handle) / 0xA6 (bad dst offset)
+    mov [ss:bp + 16], al
     popad
-    mov bl, 0xA5
     stc
     ret
 
 xms_resolve_addr:
-    ; DX = handle (0 = EAX holds seg:off), EAX = offset or seg:off
+    ; DX = handle (0 = EAX holds seg:off), EAX = offset or seg:off, ECX = byte length
     push ebx
     test dx, dx
     jnz .from_handle
@@ -1343,7 +1550,14 @@ xms_resolve_addr:
 .from_handle:
     push si
     call xms_get_handle_ptr
-    jc .err
+    jc .err_h
+    mov ebx, [cs:si + 8]
+    shl ebx, 10                 ; Block size in bytes
+    cmp eax, ebx
+    ja .err_off
+    sub ebx, eax
+    cmp ecx, ebx
+    ja .err_off
     mov ebx, [cs:si + 4]
     shl ebx, 10
     add eax, ebx
@@ -1351,7 +1565,14 @@ xms_resolve_addr:
     pop ebx
     clc
     ret
-.err:
+.err_off:
+    mov al, 0xA4
+    pop si
+    pop ebx
+    stc
+    ret
+.err_h:
+    mov al, 0xA3
     pop si
     pop ebx
     stc
@@ -1470,9 +1691,14 @@ init_ems_manager:
     mov dword [es:MCB_NAME + 4], '0   '
 
     mov es, ax
-    ; Populate device header + far jump to HMA_SEG:HMA_VEC_EMS
-    mov dword [es:0x0000], 0xFFFFFFFF
-    mov word  [es:0x0004], 0x8000
+    ; Populate device header & link into SYSVARS NUL character device chain!
+    mov bx, [ds:LS_SYSVARS + 0x22]
+    mov cx, [ds:LS_SYSVARS + 0x24]
+    mov [es:0x0000], bx
+    mov [es:0x0002], cx
+    mov word [ds:LS_SYSVARS + 0x22], 0x0000
+    mov [ds:LS_SYSVARS + 0x24], ax
+    mov word  [es:0x0004], 0xC000
     mov word  [es:0x0006], 0x0012
     mov word  [es:0x0008], 0x0012
     mov dword [es:0x000A], 'EMMX'
@@ -1489,9 +1715,10 @@ init_ems_manager:
     mov word [ds:0x67 * 4 + 0], 0x0014
     mov word [ds:0x67 * 4 + 2], ax
 
-    ; Initialize EMS handle & page allocation bitmap (256 pages * 16 KB = 4 MB)
+    ; Initialize EMS handle & page allocation tables (256 pages * 16 KB = 4 MB)
     push cs
     pop es
+    cld
     mov di, ems_page_owner
     mov cx, 256
     mov ax, 0xFFFF              ; 0xFFFF = free page
@@ -1502,10 +1729,19 @@ init_ems_manager:
     xor al, al
     rep stosb
 
+    mov di, ems_map_is_saved
+    mov cx, MAX_EMS_HANDLES
+    rep stosb
+
+    mov di, ems_handle_names
+    mov cx, (MAX_EMS_HANDLES * 8) / 2
+    xor ax, ax
+    rep stosw
+
     ; Handle 0 (OS handle) always exists per LIM EMS 4.0 spec
     mov byte [cs:ems_handle_used + 0], 1
 
-    ; Mark all 4 physical slots at E000h..EC00h unmapped (0xFFFF)
+    ; Mark all 4 physical slots unmapped (0xFFFF)
     mov cx, 4
     mov di, ems_slot_page
     mov ax, 0xFFFF
@@ -1525,6 +1761,7 @@ init_ems_manager:
 ; -----------------------------------------------------------------------------
 hma_ems_int67:
     sti
+    cld
     cmp ah, 0x40
     je .status
     cmp ah, 0x41
@@ -1534,23 +1771,29 @@ hma_ems_int67:
     cmp ah, 0x43
     je .alloc
     cmp ah, 0x44
-    je .map
+    je near .map
     cmp ah, 0x45
-    je .free
+    je near .free
     cmp ah, 0x46
-    je .ver
+    je near .ver
     cmp ah, 0x47
-    je .save_map
+    je near .save_map
     cmp ah, 0x48
-    je .rest_map
+    je near .rest_map
     cmp ah, 0x4B
-    je .num_handles
+    je near .num_handles
     cmp ah, 0x4C
-    je .handle_pages
+    je near .handle_pages
+    cmp ah, 0x4D
+    je near .all_handle_pages
+    cmp ah, 0x4E
+    je near .get_set_page_map
     cmp ah, 0x50
-    je .map_multi
+    je near .map_multi
     cmp ah, 0x53
-    je .handle_name
+    je near .handle_name
+    cmp ah, 0x58
+    je near .mappable_array
     mov ah, 0x84                ; Undefined function
     iret
 
@@ -1589,7 +1832,8 @@ hma_ems_int67:
     push cx
     push si
     push di
-    ; Check enough free pages
+    ; Check enough free pages (preserving caller AL!)
+    push ax
     xor ax, ax
     mov si, ems_page_owner
     mov cx, 256
@@ -1601,6 +1845,7 @@ hma_ems_int67:
     add si, 2
     loop .chk_p
     cmp ax, bx
+    pop ax
     jb .no_ems_pages
 
     ; Find free EMS handle (1..MAX_EMS_HANDLES-1)
@@ -1615,6 +1860,13 @@ hma_ems_int67:
 
 .got_h:
     mov byte [cs:ems_handle_used + di], 1
+    mov byte [cs:ems_map_is_saved + di], 0
+    ; Zero 8-byte handle name
+    push di
+    shl di, 3
+    mov dword [cs:ems_handle_names + di + 0], 0
+    mov dword [cs:ems_handle_names + di + 4], 0
+    pop di
     ; Assign BX pages to handle DI with sequential logical indices 0..BX-1
     xor dx, dx                  ; DX = logical page index
     xor si, si                  ; SI = byte offset (page * 2)
@@ -1693,10 +1945,14 @@ hma_ems_int67:
     inc si
     cmp si, 256
     jb .fr_lp
+    mov bx, dx
+    mov byte [cs:ems_map_is_saved + bx], 0
     test dx, dx
     jz .keep_h0
-    mov bx, dx
     mov byte [cs:ems_handle_used + bx], 0
+    shl bx, 3
+    mov dword [cs:ems_handle_names + bx + 0], 0
+    mov dword [cs:ems_handle_names + bx + 4], 0
 .keep_h0:
     pop di
     pop si
@@ -1711,43 +1967,95 @@ hma_ems_int67:
     iret
 
 .save_map:
-    push si
-    xor si, si
-.sv_lp:
-    mov ax, [cs:ems_slot_page + si]
-    mov [cs:ems_saved_map + si], ax
-    add si, 2
-    cmp si, 8
-    jb .sv_lp
-    pop si
-    xor ah, ah
-    iret
-
-.rest_map:
+    ; DX = handle -> save 4-slot map into per-handle save slot without clobbering AL!
+    cmp dx, MAX_EMS_HANDLES
+    jae near .bad_ems_h
+    push bx
+    push cx
     push si
     push di
-    push bx
+    mov bx, dx
+    cmp byte [cs:ems_handle_used + bx], 0
+    je .sv_bad_h
+    cmp byte [cs:ems_map_is_saved + bx], 0
+    jne .sv_dup_err
+    mov byte [cs:ems_map_is_saved + bx], 1
+    mov di, bx
+    shl di, 3                   ; 8 bytes per handle
     xor si, si
-    xor di, di
-.rs_lp:
-    mov bx, [cs:ems_saved_map + di]
-    mov ax, si
-    call ems_swap_slot_raw      ; AL = slot 0..3, BX = global page 0..255 or FFFF
-    inc si
+.sv_lp:
+    mov cx, [cs:ems_slot_page + si]
+    mov [cs:ems_saved_map + di], cx
+    add si, 2
     add di, 2
-    cmp si, 4
-    jb .rs_lp
-    pop bx
+    cmp si, 8
+    jb .sv_lp
     pop di
     pop si
+    pop cx
+    pop bx
     xor ah, ah
+    iret
+.sv_dup_err:
+    pop di
+    pop si
+    pop cx
+    pop bx
+    mov ah, 0x8D                ; Save area already in use for this handle
+    iret
+.sv_bad_h:
+    pop di
+    pop si
+    pop cx
+    pop bx
+    jmp .bad_ems_h
+
+.rest_map:
+    ; DX = handle -> restore 4-slot map from per-handle save slot, preserving AL!
+    cmp dx, MAX_EMS_HANDLES
+    jae near .bad_ems_h
+    push bx
+    push cx
+    push si
+    push di
+    mov bx, dx
+    cmp byte [cs:ems_handle_used + bx], 0
+    je .sv_bad_h
+    cmp byte [cs:ems_map_is_saved + bx], 0
+    je .rs_none_err
+    mov byte [cs:ems_map_is_saved + bx], 0
+    mov di, bx
+    shl di, 3
+    push ax
+    xor cx, cx
+.rs_lp:
+    mov bx, [cs:ems_saved_map + di]
+    mov al, cl
+    call ems_swap_slot_raw      ; AL = slot 0..3, BX = global page 0..255 or FFFF
+    inc cl
+    add di, 2
+    cmp cl, 4
+    jb .rs_lp
+    pop ax
+    pop di
+    pop si
+    pop cx
+    pop bx
+    xor ah, ah
+    iret
+.rs_none_err:
+    pop di
+    pop si
+    pop cx
+    pop bx
+    mov ah, 0x8E                ; No saved page map for this handle
     iret
 
 .num_handles:
     push cx
     push si
     xor bx, bx
-    mov si, 0
+    xor si, si
     mov cx, MAX_EMS_HANDLES
 .nh_lp:
     cmp byte [cs:ems_handle_used + si], 0
@@ -1763,10 +2071,12 @@ hma_ems_int67:
 
 .handle_pages:
     cmp dx, MAX_EMS_HANDLES
-    jae .bad_ems_h
-    mov bx, dx
-    cmp byte [cs:ems_handle_used + bx], 0
-    je .bad_ems_h
+    jae near .bad_ems_h
+    push si
+    mov si, dx
+    cmp byte [cs:ems_handle_used + si], 0
+    pop si
+    je near .bad_ems_h
     push si
     xor bx, bx
     xor si, si
@@ -1782,25 +2092,134 @@ hma_ems_int67:
     xor ah, ah
     iret
 
-.map_multi:
-    ; AL=0 (physical page numbers), CX=count, DX=handle, DS:SI -> [log_page, phys_page]
+.all_handle_pages:
+    ; AH=4Dh: Fill ES:DI with { word handle, word pages } for all active handles -> BX = count
+    push cx
+    push dx
+    push si
+    push di
+    xor bx, bx
+    xor dx, dx
+.ahp_h:
+    cmp dx, MAX_EMS_HANDLES
+    jae .ahp_done
+    mov si, dx
+    cmp byte [cs:ems_handle_used + si], 0
+    je .ahp_nx_h
+    xor cx, cx
+    xor si, si
+.ahp_cnt:
+    cmp [cs:ems_page_owner + si], dx
+    jne .ahp_cnt_nx
+    inc cx
+.ahp_cnt_nx:
+    add si, 2
+    cmp si, 512
+    jb .ahp_cnt
+    mov [es:di + 0], dx
+    mov [es:di + 2], cx
+    add di, 4
+    inc bx
+.ahp_nx_h:
+    inc dx
+    jmp .ahp_h
+.ahp_done:
+    pop di
+    pop si
+    pop dx
+    pop cx
+    xor ah, ah
+    iret
+
+.get_set_page_map:
+    ; AH=4Eh: AL=0 Get (ES:DI), AL=1 Set (DS:SI), AL=2 Get & Set, AL=3 Size (AL=8)
+    cmp al, 3
+    ja .bad_subfn
+    je .gspm_size
+    push bx
+    push cx
+    push si
+    push di
+    cmp al, 1
+    je .gspm_set
+    ; Get current 8-byte page map into ES:DI
+    push si
+    xor si, si
+    mov cx, 4
+.gspm_get_lp:
+    mov bx, [cs:ems_slot_page + si]
+    mov [es:di], bx
+    add si, 2
+    add di, 2
+    loop .gspm_get_lp
+    pop si
     cmp al, 0
-    jne .bad_subfn
+    je .gspm_ok
+.gspm_set:
+    push ax
+    xor cl, cl
+.gspm_set_lp:
+    mov bx, [ds:si]
+    mov al, cl
+    call ems_swap_slot_raw
+    add si, 2
+    inc cl
+    cmp cl, 4
+    jb .gspm_set_lp
+    pop ax
+.gspm_ok:
+    pop di
+    pop si
+    pop cx
+    pop bx
+    xor ah, ah
+    iret
+.gspm_size:
+    mov ax, 0x0008              ; AH=0, AL=8 bytes
+    iret
+
+.map_multi:
+    ; AL=0 (physical page 0..3) or AL=1 (segment address), CX=count, DX=handle, DS:SI -> pairs
+    cmp al, 1
+    ja .bad_subfn
     push cx
     push si
     push bx
+    push bp
+    mov bp, ax                  ; Save caller AL (subfunction 0 or 1) in BP low byte
     jcxz .mm_ok
 .mm_lp:
-    mov bx, [ds:si]
-    mov al, [ds:si + 2]
+    mov bx, [ds:si]             ; Logical page (or 0xFFFF unmap)
+    mov ax, [ds:si + 2]         ; Physical page index (AL=0) or segment (AL=1)
+    test bp, 0x00FF
+    jz .mm_do_one
+    sub ax, [cs:ems_cur_frame_seg]
+    jb .mm_bad_phys
+    test ax, 0x03FF
+    jnz .mm_bad_phys
+    shr ax, 10                  ; Convert +0x0000..+0x0C00 -> slot 0..3
+    cmp ax, 3
+    ja .mm_bad_phys
+.mm_do_one:
     call ems_map_one
     test ah, ah
     jnz .mm_err
     add si, 4
     loop .mm_lp
 .mm_ok:
+    mov ax, bp                  ; Restore caller AL
     xor ah, ah
+    jmp short .mm_out
+.mm_bad_phys:
+    mov ax, bp
+    mov ah, 0x8B
+    jmp short .mm_out
 .mm_err:
+    mov bh, ah
+    mov ax, bp
+    mov ah, bh
+.mm_out:
+    pop bp
     pop bx
     pop si
     pop cx
@@ -1810,6 +2229,73 @@ hma_ems_int67:
     iret
 
 .handle_name:
+    ; AH=53h: AL=0 Get 8-byte name (DX -> ES:DI), AL=1 Set 8-byte name (DX <- DS:SI)
+    cmp al, 1
+    ja .bad_subfn
+    cmp dx, MAX_EMS_HANDLES
+    jae .bad_ems_h
+    push bx
+    push cx
+    push si
+    push di
+    mov bx, dx
+    cmp byte [cs:ems_handle_used + bx], 0
+    je .hn_bad_h
+    shl bx, 3
+    mov cx, 8
+    cmp al, 1
+    je .hn_set
+.hn_get_lp:
+    mov ah, [cs:ems_handle_names + bx]
+    mov [es:di], ah
+    inc bx
+    inc di
+    loop .hn_get_lp
+    jmp short .hn_ok
+.hn_set:
+.hn_set_lp:
+    mov ah, [ds:si]
+    mov [cs:ems_handle_names + bx], ah
+    inc si
+    inc bx
+    loop .hn_set_lp
+.hn_ok:
+    pop di
+    pop si
+    pop cx
+    pop bx
+    xor ah, ah
+    iret
+.hn_bad_h:
+    pop di
+    pop si
+    pop cx
+    pop bx
+    jmp short .bad_ems_h
+
+.mappable_array:
+    ; AH=58h: AL=0 Get { word seg, word phys_page } * 4 into ES:DI, CX=4; AL=1 Get count CX=4
+    cmp al, 1
+    ja .bad_subfn
+    je .ma_cnt
+    push ax
+    push bx
+    push di
+    mov ax, [cs:ems_cur_frame_seg]
+    xor bx, bx
+.ma_lp:
+    mov [es:di + 0], ax
+    mov [es:di + 2], bx
+    add ax, 0x0400
+    add di, 4
+    inc bx
+    cmp bx, 4
+    jb .ma_lp
+    pop di
+    pop bx
+    pop ax
+.ma_cnt:
+    mov cx, 4
     xor ah, ah
     iret
 
@@ -1935,11 +2421,16 @@ e820_best_kb        dd 0
 xms_highest_phys    dd 0x00FFFFFF
 ems_backing_phys_kb dd 1088
 dpmi_host_phys_kb   dd 5184
+xms_tmp_eax         dd 0
+xms_tmp_ebx         dd 0
+xms_tmp_edx         dd 0
 
 align 4
 xms_handles         times (MAX_XMS_HANDLES * 16) db 0
 ems_page_owner      times 256 dw 0xFFFF
 ems_page_logidx     times 256 dw 0
 ems_handle_used     times MAX_EMS_HANDLES db 0
+ems_map_is_saved    times MAX_EMS_HANDLES db 0
 ems_slot_page       times 4 dw 0xFFFF
-ems_saved_map       times 4 dw 0xFFFF
+ems_saved_map       times (MAX_EMS_HANDLES * 4) dw 0xFFFF
+ems_handle_names    times (MAX_EMS_HANDLES * 8) db 0

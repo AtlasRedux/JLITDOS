@@ -3,6 +3,7 @@
 JLITDOS Automated QEMU Hardware Boot & Verification Harness (tools/verify_qemu.py)
 """
 
+import shutil
 import socket
 import struct
 import subprocess
@@ -12,8 +13,10 @@ import zlib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-QEMU = ROOT / "tools" / "qemu" / "qemu-system-i386.exe"
+_LOCAL_QEMU = ROOT / "tools" / "qemu" / "qemu-system-i386.exe"
+QEMU = _LOCAL_QEMU if _LOCAL_QEMU.exists() else Path(shutil.which("qemu-system-i386") or "qemu-system-i386")
 QSHARE = ROOT / "tools" / "qemu" / "share"
+QEMU_PREFIX = [str(QEMU)] + (["-L", str(QSHARE)] if QSHARE.exists() else [])
 BUILD = ROOT / "build"
 
 sys.path.insert(0, str(ROOT))
@@ -80,8 +83,7 @@ def run_serial_test_suite() -> str:
     if log_file.exists():
         log_file.unlink()
 
-    cmd = [
-        str(QEMU), "-L", str(QSHARE),
+    cmd = QEMU_PREFIX + [
         "-M", "pc", "-m", "16M",
         "-drive", "file=build/jlitdos.img,format=raw,if=ide,index=0",
         "-boot", "c",
@@ -126,8 +128,7 @@ def capture_svga_game_screenshot() -> Path:
         ppm_path.unlink()
 
     mon_port = 44451
-    cmd = [
-        str(QEMU), "-L", str(QSHARE),
+    cmd = QEMU_PREFIX + [
         "-M", "pc", "-m", "16M",
         "-drive", f"file={img},format=raw,if=ide,index=0",
         "-boot", "c",

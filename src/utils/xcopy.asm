@@ -28,8 +28,25 @@ COPY_CHUNK      equ 0x8000              ; 32 KB fast transfer buffer
 start:
     cld
     mov ax, cs
+    dec ax
+    mov es, ax
+    mov bx, xcopy_stack_top
+    add bx, 15
+    shr bx, 4
+    cmp [es:MCB_SIZE], bx
+    jae .mcb_ok
+    mov ax, cs
+    mov ds, ax
+    mov dx, msg_oom
+    mov ah, 0x09
+    int 0x21
+    mov ax, 0x4C08
+    int 0x21
+.mcb_ok:
+    mov ax, cs
     mov ds, ax
     mov es, ax
+    mov sp, xcopy_stack_top
 
     ; Parse PSP command tail at 0x0080
     mov si, 0x0081
@@ -214,8 +231,50 @@ start:
     mov di, dst_dir
     call strcpy_norm_dir
 
+    ; Canonicalize src_dir & dst_dir to reject self-copy truncation and /S cyclic recursion!
+    mov si, src_dir
+    mov di, copy_buf
+    call canonicalize_dir
+    mov si, dst_dir
+    mov di, copy_buf + 256
+    call canonicalize_dir
+
+    mov si, copy_buf
+    mov di, copy_buf + 256
+.cmp_cyc:
+    mov al, [si]
+    cmp al, [di]
+    jne .chk_sub_cyc
+    test al, al
+    jz .err_self
+    inc si
+    inc di
+    jmp .cmp_cyc
+.chk_sub_cyc:
+    ; If [si] == 0 and opt_subdirs == 1, dst_dir is inside src_dir -> cyclic copy!
+    test al, al
+    jnz .start_copy
+    cmp byte [opt_subdirs], 1
+    je .err_cyclic
+    jmp .start_copy
+
+.err_self:
+    mov dx, msg_self_err
+    mov ah, 0x09
+    int 0x21
+    mov ax, 0x4C04
+    int 0x21
+.err_cyclic:
+    mov dx, msg_cyclic_err
+    mov ah, 0x09
+    int 0x21
+    mov ax, 0x4C04
+    int 0x21
+
+.start_copy:
     ; Start recursive copy at depth 0
     mov byte [cur_depth], 0
+    mov byte [had_io_err], 0
     mov dword [files_copied], 0
     call copy_tree
 
@@ -225,7 +284,8 @@ start:
     mov dx, msg_summary
     mov ah, 0x09
     int 0x21
-    mov ax, 0x4C00
+    mov al, [had_io_err]
+    mov ah, 0x4C
     int 0x21
 
 ; =============================================================================
@@ -442,7 +502,7 @@ copy_one_file:
     mov cx, COPY_CHUNK
     mov ah, 0x3F
     int 0x21
-    jc .done_cp
+    jc .err_unlink
     test ax, ax
     jz .done_cp
     mov cx, ax
@@ -450,15 +510,37 @@ copy_one_file:
     mov dx, copy_buf
     mov ah, 0x40
     int 0x21
-    jc .done_cp
+    jc .err_unlink
     cmp ax, cx
-    jne .done_cp
+    jne .err_unlink
     jmp .lp
 
 .done_cp:
+    ; Preserve source file modification timestamp
+    mov bx, [src_h]
+    mov ax, 0x5700
+    int 0x21
+    jc .cls_ok
+    mov bx, [dst_h]
+    mov ax, 0x5701
+    int 0x21
+.cls_ok:
     inc dword [files_copied]
     mov bx, [dst_h]
     mov ah, 0x3E
+    int 0x21
+    jmp .cls_src
+
+.err_unlink:
+    mov byte [had_io_err], 4
+    mov bx, [dst_h]
+    mov ah, 0x3E
+    int 0x21
+    mov dx, dst_file_buf
+    mov ah, 0x41
+    int 0x21
+    mov dx, msg_io_err
+    mov ah, 0x09
     int 0x21
 .cls_src:
     mov bx, [src_h]
@@ -671,6 +753,142 @@ strcat_di:
     pop si
     ret
 
+; Canonicalizes directory path DS:SI into ES:DI as "D:\PATH\" (collapsing . and ..)
+canonicalize_dir:
+    push ax
+    push bx
+    push cx
+    push dx
+    push si
+    push di
+    push bp
+    mov bp, di
+    cmp byte [si + 1], ':'
+    jne .def_d
+    mov al, [si]
+    call to_upper
+    add si, 2
+    jmp .got_d
+.def_d:
+    push si
+    mov ah, 0x19
+    int 0x21
+    pop si
+    add al, 'A'
+.got_d:
+    mov [di], al
+    mov word [di + 1], ':\'
+    add di, 3
+    cmp byte [si], '\'
+    je .abs_d
+    cmp byte [si], '/'
+    je .abs_d
+    push si
+    push di
+    mov dl, [bp]
+    sub dl, 'A' - 1
+    mov si, copy_buf + 512
+    mov byte [si], 0
+    mov ah, 0x47
+    int 0x21
+    pop di
+    mov si, copy_buf + 512
+    cmp byte [si], 0
+    je .cwd_done
+.cp_cwd:
+    lodsb
+    test al, al
+    jz .cwd_sl
+    call to_upper
+    stosb
+    jmp .cp_cwd
+.cwd_sl:
+    mov al, '\'
+    stosb
+.cwd_done:
+    pop si
+    jmp .seg_lp
+.abs_d:
+    inc si
+.seg_lp:
+    cmp byte [si], '\'
+    je .sk_s
+    cmp byte [si], '/'
+    jne .chk_e
+.sk_s:
+    inc si
+    jmp .seg_lp
+.chk_e:
+    cmp byte [si], 0
+    je .fin
+    cmp byte [si], '.'
+    jne .cp_c
+    mov al, [si + 1]
+    cmp al, 0
+    je .fin
+    cmp al, '\'
+    je .d1
+    cmp al, '/'
+    je .d1
+    cmp al, '.'
+    jne .cp_c
+    mov al, [si + 2]
+    cmp al, 0
+    je .d2
+    cmp al, '\'
+    je .d2
+    cmp al, '/'
+    jne .cp_c
+.d2:
+    add si, 2
+    lea bx, [bp + 3]
+    cmp di, bx
+    jbe .seg_lp
+    dec di
+.bk:
+    cmp di, bx
+    jbe .seg_lp
+    cmp byte [di - 1], '\'
+    je .seg_lp
+    dec di
+    jmp .bk
+.d1:
+    inc si
+    jmp .seg_lp
+.cp_c:
+    mov cx, bp
+    add cx, 220
+.c_lp:
+    lodsb
+    test al, al
+    jz .fin_sl
+    cmp al, '\'
+    je .fin_sl_cont
+    cmp al, '/'
+    je .fin_sl_cont
+    cmp di, cx
+    jae .c_lp
+    call to_upper
+    stosb
+    jmp .c_lp
+.fin_sl_cont:
+    mov al, '\'
+    stosb
+    jmp .seg_lp
+.fin_sl:
+    mov al, '\'
+    stosb
+.fin:
+    mov byte [di], 0
+    pop bp
+    pop di
+    pop si
+    pop dx
+    pop cx
+    pop bx
+    pop ax
+    ret
+
 print_asciiz:
     push ax
     push dx
@@ -734,6 +952,10 @@ msg_usage       db 'Copies files and directory trees.', 13, 10, 13, 10
                 db '  /H  Copies hidden and system files also.', 13, 10
                 db '  /Y  Suppresses prompting to overwrite existing files.', 13, 10, '$'
 msg_summary     db ' File(s) copied', 13, 10, '$'
+msg_self_err    db 'File cannot be copied onto itself', 13, 10, '$'
+msg_cyclic_err  db 'Cannot perform a cyclic copy', 13, 10, '$'
+msg_io_err      db 'Disk full or write error during XCOPY', 13, 10, '$'
+msg_oom         db 'Insufficient memory for XCOPY', 13, 10, '$'
 
 arg_count       db 0
 opt_subdirs     db 0
@@ -741,6 +963,7 @@ opt_empty       db 0
 opt_quiet       db 0
 opt_hidden      db 0
 cur_depth       db 0
+had_io_err      db 0
 src_h           dw 0
 dst_h           dw 0
 files_copied    dd 0
@@ -757,3 +980,6 @@ dst_file_buf    resb 224
 mk_buf          resb 224
 dta_stack       resb (MAX_DEPTH * DTA_STRIDE)
 copy_buf        resb COPY_CHUNK
+alignb 16
+xcopy_stack     resb 1024
+xcopy_stack_top:

@@ -21,6 +21,8 @@ jmp near hma_ems_int67          ; 0x0028: HMA_VEC_EMS
 jmp near hma_dpmi_switch        ; 0x002B: HMA_VEC_DPMI
 jmp near hma_int23_default      ; 0x002E: HMA_VEC_INT23
 jmp near hma_int24_default      ; 0x0031: HMA_VEC_INT24
+jmp near hma_int25_handler      ; 0x0034: HMA_VEC_INT25
+jmp near hma_int26_handler      ; 0x0037: HMA_VEC_INT26
 
 ; --- Core Subsystems (All executing natively from HMA FFFF:xxxx!) ---
 %include "umb_xms_ems.inc"
@@ -110,6 +112,10 @@ hma_kernel_init:
     mov word [es:0x23*4 + 2], LOW_STUB_SEG
     mov word [es:0x24*4 + 0], 0x0188
     mov word [es:0x24*4 + 2], LOW_STUB_SEG
+    mov word [es:0x25*4 + 0], LS_TRAMP_INT25
+    mov word [es:0x25*4 + 2], LOW_STUB_SEG
+    mov word [es:0x26*4 + 0], LS_TRAMP_INT26
+    mov word [es:0x26*4 + 2], LOW_STUB_SEG
     mov word [es:0x27*4 + 0], 0x01A0
     mov word [es:0x27*4 + 2], LOW_STUB_SEG
     mov word [es:0x28*4 + 0], 0x01B8
@@ -182,6 +188,7 @@ init_master_env_and_boot_psp:
     mov cx, 32
     mov dx, MCB_OWNER_DOS
     call alloc_sys_umb_or_low
+    jc near .done_init_env
     mov [cs:boot_init_env_seg], ax
     mov bx, LOW_STUB_SEG
     mov ds, bx
@@ -215,6 +222,7 @@ init_master_env_and_boot_psp:
     mov cx, 16
     mov dx, MCB_OWNER_DOS
     call alloc_sys_umb_or_low
+    jc .done_init_env
     mov [cs:boot_psp_seg], ax
     mov [ds:LS_CUR_PSP], ax
     mov [ds:LS_CUR_DTA_SEG], ax
@@ -236,6 +244,7 @@ init_master_env_and_boot_psp:
     mov [es:0x002C], ax
     call psp_init_jft
 
+.done_init_env:
     pop es
     pop ds
     popad
@@ -247,7 +256,10 @@ init_master_env_and_boot_psp:
 env_set_master_var:
     pushad
     push es
-    mov es, [cs:boot_init_env_seg]
+    mov ax, [cs:boot_init_env_seg]
+    test ax, ax
+    jz .done
+    mov es, ax
     ; Find '=' length in CS:SI
     mov bx, si
     xor cx, cx
@@ -288,6 +300,9 @@ env_set_master_var:
     inc di
     cmp byte [es:di - 1], 0
     jne .skip_old
+    ; If [es:di] == 0, the matched entry was already the last variable!
+    cmp byte [es:di], 0
+    je .was_last
     ; Copy from DI down to BX until double NUL
 .shift_dn:
     mov al, [es:di]
@@ -298,8 +313,8 @@ env_set_master_var:
     jnz .shift_dn
     cmp byte [es:di], 0
     jne .shift_dn
+.was_last:
     mov byte [es:bx], 0
-    dec bx
     mov di, bx
     jmp .append_here
 
@@ -314,15 +329,42 @@ env_set_master_var:
     jmp .scan_env
 
 .append_here:
-    cmp di, 460
-    jae .done
+    ; If value after '=' is empty ("SET KEY="), leave variable deleted
+    mov bx, si
+    add bx, cx
+    cmp byte [cs:bx], 0
+    je .done
+    ; Measure full "KEY=VAL" length and ensure di + len + 2 <= 512 (32 paras)!
+    mov bx, si
+    xor dx, dx
+.m_len:
+    cmp byte [cs:bx], 0
+    je .chk_fit
+    inc bx
+    inc dx
+    jmp .m_len
+.chk_fit:
+    mov ax, di
+    add ax, dx
+    add ax, 2
+    cmp ax, 512
+    ja .done
 .cp_new:
+    mov al, [cs:si]
+    cmp al, '='
+    je .cp_val_rest
+    call to_upper_al
+    mov [es:di], al
+    inc si
+    inc di
+    jmp .cp_new
+.cp_val_rest:
     mov al, [cs:si]
     mov [es:di], al
     inc si
     inc di
     test al, al
-    jnz .cp_new
+    jnz .cp_val_rest
     mov byte [es:di], 0         ; Double NUL terminator
 .done:
     pop es
@@ -330,7 +372,7 @@ env_set_master_var:
     ret
 
 ; -----------------------------------------------------------------------------
-; process_config_sys: Parses C:\CONFIG.SYS and loads DEVICEHIGH= .SYS drivers!
+; process_config_sys: Parses C:\CONFIG.SYS and loads DEVICE= / DEVICEHIGH= drivers!
 ; -----------------------------------------------------------------------------
 process_config_sys:
     pushad
@@ -346,19 +388,28 @@ process_config_sys:
     jc near .done
 
     mov bx, ax                  ; BX = file handle
-    ; Allocate temporary 2 KB buffer in UMB to read CONFIG.SYS
+    ; Allocate temporary 4 KB buffer in Conventional RAM (freed at .free_cfg before COMMAND.COM
+    ; launches!) so DEVICEHIGH= drivers pack contiguously in UMB without a 4 KB hole!
     push bx
-    mov cx, 128                 ; 2 KB
-    mov dx, MCB_OWNER_DOS
-    call alloc_sys_umb_or_low
-    mov [cs:cfg_buf_seg], ax
+    mov bx, 256                 ; 4 KB (256 paragraphs)
+    mov ah, 0x48
+    int 0x21
     pop bx
+    jnc .got_cfg_buf
+    mov ah, 0x3E
+    int 0x21
+    jmp .done
+.got_cfg_buf:
+    mov [cs:cfg_buf_seg], ax
 
     mov ds, [cs:cfg_buf_seg]
     xor dx, dx
-    mov cx, 2000
+    mov cx, 4094
     mov ah, 0x3F
     int 0x21                    ; AX = bytes read
+    jnc .cfg_rd_ok
+    xor ax, ax
+.cfg_rd_ok:
     mov di, ax
     mov byte [ds:di], 0         ; NUL-terminate
 
@@ -434,13 +485,21 @@ process_config_sys:
     ret
 
 handle_config_directive:
-    ; Ignore ';' or 'REM ' comments
+    ; Ignore ';' or 'REM' comments
     cmp byte [cs:cfg_line_buf], ';'
     je .ret
     mov si, cfg_line_buf
-    mov di, kw_rem
+    mov di, kw_rem_word
     call cs_starts_with_ci
-    jnc .ret
+    jc .not_rem
+    mov al, [cs:si]
+    test al, al
+    jz .ret
+    cmp al, ' '
+    je .ret
+    cmp al, 9
+    je .ret
+.not_rem:
 
     ; Check DEVICEHIGH=
     mov si, cfg_line_buf
@@ -577,6 +636,13 @@ load_sys_driver:
     xor cx, cx
     xor dx, dx
     int 0x21                    ; DX:AX = size
+    jc near .close_abort_drv
+    test dx, dx
+    jnz near .close_abort_drv   ; Reject > 64 KB .SYS files cleanly
+    test ax, ax
+    jz near .close_abort_drv
+    cmp ax, 0xEFF0
+    ja near .close_abort_drv    ; Must fit in 64 KB segment with scratch + INIT packet
     mov [cs:drv_size_lo], ax
     mov bx, [cs:drv_handle]
     mov ax, 0x4200
@@ -584,17 +650,37 @@ load_sys_driver:
     xor dx, dx
     int 0x21
 
-    ; Allocate UMB block (file_size + 2 KB scratch space for driver init stack/BSS)
-    mov cx, [cs:drv_size_lo]
-    add cx, 2063
-    shr cx, 4                   ; Paragraphs
+    ; Allocate block (file_size + ~4 KB scratch space for driver BSS/stack + INIT packet)
+    movzx eax, word [cs:drv_size_lo]
+    add eax, 4095
+    shr eax, 4                  ; Paragraphs
+    cmp eax, 0x0FFF
+    jbe .paras_ok
+    mov eax, 0x0FFF
+.paras_ok:
+    mov cx, ax
+    mov [cs:drv_alloc_paras], cx
     mov dx, MCB_OWNER_DOS
     cmp byte [cs:drv_load_high], 0
-    je .alloc_low_drv
+    je .alloc_low_only_drv
     call umb_raw_alloc
     jnc .got_drv_seg
-.alloc_low_drv:
-    call alloc_sys_umb_or_low
+.alloc_low_only_drv:
+    push bx
+    push si
+    push di
+    push ds
+    mov ax, LOW_STUB_SEG
+    mov ds, ax
+    mov si, SYS_MCB_SEG
+    mov di, [ds:LS_BRIDGE_MCB_SEG]
+    mov bl, ALLOC_FIRST_FIT
+    call mcb_alloc_in_chain
+    pop ds
+    pop di
+    pop si
+    pop bx
+    jc near .close_abort_drv
 .got_drv_seg:
     mov [cs:drv_seg], ax
 
@@ -627,8 +713,11 @@ load_sys_driver:
     mov cx, [cs:drv_size_lo]
     mov ah, 0x3F
     int 0x21
+    pushf
     mov ah, 0x3E
     int 0x21
+    popf
+    jc near .free_nonresident_drv
 
     ; Verify standard DOS device header ([0x0006]=Strategy, [0x0008]=Interrupt)
     mov es, [cs:drv_seg]
@@ -637,12 +726,12 @@ load_sys_driver:
     mov ax, [cs:drv_seg]
     mov [cs:drv_call_ptr + 2], ax
 
-    ; Build 26-byte INIT Request Packet in Low Stub scratch or driver tail!
-    ; (Put packet at end of allocated driver block [drv_seg : drv_size_aligned] so
-    ;  even drivers that don't enable A20 see a normal <1MB ES:BX pointer!)
-    mov di, [cs:drv_size_lo]
-    add di, 31
-    and di, 0xFFF0              ; Paragraph-aligned offset right after binary
+    ; Place 26-byte INIT Request Packet + command line at the TOP of the allocated
+    ; driver block so any uninitialized BSS right after drv_size_lo stays untouched!
+    mov di, [cs:drv_alloc_paras]
+    shl di, 4
+    sub di, 176
+    and di, 0xFFF0
     mov [cs:drv_req_off], di
 
     ; Copy command line right after the 32-byte request packet ([drv_seg : di + 32])
@@ -650,6 +739,7 @@ load_sys_driver:
     add di, 32
     mov bx, di
     mov si, [cs:drv_cmdline_off]
+    mov cx, 136
 .cp_cl:
     mov al, [cs:si]
     test al, al
@@ -657,7 +747,7 @@ load_sys_driver:
     mov [es:di], al
     inc si
     inc di
-    jmp .cp_cl
+    loop .cp_cl
 .cl_end:
     mov byte [es:di], 0x0D
     mov byte [es:di + 1], 0x0A
@@ -703,24 +793,65 @@ load_sys_driver:
     call LOW_STUB_SEG:LS_CALL_FAR_DRV
     pop ds
 
-    ; Inspect returned Break Address at [drv_seg : drv_req_off + 0x0E]!
+    ; Compute full 20-bit linear Break Address delta from [es:di + 0x0E..0x11]!
     mov es, [cs:drv_seg]
     mov di, [cs:drv_req_off]
-    mov bx, [es:di + 0x0E]              ; Break offset (bytes to keep resident)
-    test bx, bx
-    jz .free_nonresident_drv
-
-    ; Shrink driver's UMB MCB down to exact (bx + 15) >> 4 paragraphs!
-    add bx, 15
-    shr bx, 4
+    movzx eax, word [es:di + 0x10]      ; Break segment
+    shl eax, 4
+    movzx edx, word [es:di + 0x0E]      ; Break offset
+    add eax, edx
+    movzx ecx, word [cs:drv_seg]
+    shl ecx, 4
+    cmp eax, ecx
+    jbe .free_nonresident_drv
+    sub eax, ecx
+    add eax, 15
+    shr eax, 4                          ; EAX = resident paragraphs
+    cmp eax, 0xFFFF
+    jbe .shrink_drv_ok
+    mov eax, 0xFFFF
+.shrink_drv_ok:
+    mov bx, ax
     mov es, [cs:drv_seg]
     mov ah, 0x4A
+    int 0x21
+
+    ; Link resident Character Device header ([drv_seg:0000], attr bit 15 == 1)
+    ; into the DOS SYSVARS NUL device chain (LOW_STUB_SEG : LS_SYSVARS + 0x22)!
+    mov es, [cs:drv_seg]
+    test word [es:0x0004], 0x8000
+    jz .done
+    mov ax, LOW_STUB_SEG
+    mov ds, ax
+    ; Walk any intra-driver header chain (offset != 0xFFFF) to its tail header
+    xor di, di
+.walk_drv_hdr:
+    mov bx, [es:di + 0x00]
+    cmp bx, 0xFFFF
+    je .link_drv_tail
+    cmp bx, di
+    jbe .link_drv_tail
+    mov [es:di + 0x02], es
+    mov di, bx
+    test word [es:di + 0x04], 0x8000
+    jnz .walk_drv_hdr
+.link_drv_tail:
+    mov eax, [ds:LS_SYSVARS + 0x22]     ; Previous NUL.next
+    mov [es:di + 0x00], eax
+    mov word [ds:LS_SYSVARS + 0x22 + 0], 0x0000
+    mov ax, [cs:drv_seg]
+    mov [ds:LS_SYSVARS + 0x22 + 2], ax
+    jmp .done
+
+.close_abort_drv:
+    mov bx, [cs:drv_handle]
+    mov ah, 0x3E
     int 0x21
     jmp .done
 
 .free_nonresident_drv:
     ; Driver chose 0 bytes resident (e.g. hardware-init-only driver like JLITSB.SYS!):
-    ; Free its UMB block completely!
+    ; Free its block completely!
     mov es, [cs:drv_seg]
     mov ah, 0x49
     int 0x21
@@ -742,7 +873,7 @@ config_sys_path     db '\CONFIG.SYS', 0
 shell_path_str      db '\COMMAND.COM', 0
 shell_cmd_tail      db 3, ' /P', 13
 
-kw_rem              db 'REM ', 0
+kw_rem_word         db 'REM', 0
 kw_devicehigh       db 'DEVICEHIGH=', 0
 kw_device           db 'DEVICE=', 0
 kw_set              db 'SET ', 0
@@ -773,6 +904,7 @@ cfg_buf_seg         dw 0
 drv_load_high       db 1
 drv_handle          dw 0
 drv_size_lo         dw 0
+drv_alloc_paras     dw 0
 drv_seg             dw 0
 drv_req_off         dw 0
 drv_cmdline_off     dw 0

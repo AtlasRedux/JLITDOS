@@ -18,19 +18,7 @@
 
 %include "dos_defs.inc"
 
-; HMA fixed entry vector offsets (must match hmakern.asm header!)
-%define HMA_VEC_INIT        0x0010
-%define HMA_VEC_INT20       0x0013
-%define HMA_VEC_INT21       0x0016
-%define HMA_VEC_INT27       0x0019
-%define HMA_VEC_INT28       0x001C
-%define HMA_VEC_INT29       0x001F
-%define HMA_VEC_INT2F       0x0022
-%define HMA_VEC_XMS         0x0025
-%define HMA_VEC_EMS         0x0028
-%define HMA_VEC_DPMI        0x002B
-%define HMA_VEC_INT23       0x002E
-%define HMA_VEC_INT24       0x0031
+; HMA fixed entry vector offsets are defined in dos_defs.inc
 
 ; --- 0x0000: Magic & Header ---
 db 'JLIT'                       ; 0x0000: LS_MAGIC
@@ -368,6 +356,80 @@ ls_enable_a20_kbc:
     jnz .w_ret
     loop .w_out_lp
     ret
+
+; --- 0x0360: CP/M CALL 5 Compatibility Stub ([PSP:0005h] = CALL FAR 0061:0360) ---
+; Converts [0x000A, user_CS, user_IP] stack frame into [user_IP, user_CS, FLAGS],
+; maps CL <= 0x24 -> AH, and jumps into INT 21h without clobbering any register.
+times (LS_CPM_CALL5 - ($ - $$)) db 0
+ls_cpm_call5:
+    push bp
+    mov bp, sp
+    push ax
+    pushf
+    pop ax
+    xchg ax, [ss:bp + 6]
+    mov [ss:bp + 2], ax
+    pop ax
+    pop bp
+    cmp cl, 0x24
+    ja .skip_cl
+    mov ah, cl
+.skip_cl:
+    jmp tramp_int21
+
+; --- 0x0378: Far Call to Real-Mode IRET Procedure (for DPMI INT 31h AX=0302h) ---
+times (LS_CALL_FAR_IRET - ($ - $$)) db 0
+ls_call_far_iret:
+    pushf
+    call far [cs:LS_DRV_CALL_PTR]
+    jmp near ls_bios_ret
+
+; --- 0x0380 / 0x0388: INT 25h & INT 26h Absolute Disk Read/Write Trampolines ---
+times (LS_TRAMP_INT25 - ($ - $$)) db 0
+tramp_int25: HMA_TRAMPOLINE int25, HMA_VEC_INT25
+
+times (LS_TRAMP_INT26 - ($ - $$)) db 0
+tramp_int26: HMA_TRAMPOLINE int26, HMA_VEC_INT26
+
+; --- 0x0390: DOS Country Case-Map Far Routine (INT 21h AH=38h [buf+12h]) ---
+; Maps CP437/CP850 international lowercase AL >= 0x80 to uppercase, preserving all regs.
+times (LS_CASEMAP_FAR - ($ - $$)) db 0
+ls_casemap_far:
+    cmp al, 0x80
+    jb .cm_ret
+    cmp al, 0x84                ; a-umlaut -> A-umlaut
+    jne .c1
+    mov al, 0x8E
+    retf
+.c1:
+    cmp al, 0x94                ; o-umlaut -> O-umlaut
+    jne .c2
+    mov al, 0x99
+    retf
+.c2:
+    cmp al, 0x81                ; u-umlaut -> U-umlaut
+    jne .c3
+    mov al, 0x9A
+    retf
+.c3:
+    cmp al, 0x86                ; a-ring -> A-ring
+    jne .c4
+    mov al, 0x8F
+    retf
+.c4:
+    cmp al, 0x91                ; ae -> AE
+    jne .c5
+    mov al, 0x92
+    retf
+.c5:
+    cmp al, 0x9B                ; o-slash -> O-slash (CP437)
+    jne .cm_ret
+    mov al, 0x9D
+.cm_ret:
+    retf
+
+; Guard: Low Stub code must never encroach on LS_BIOS_DAP (0x03C0..0x05DF)!
+times (LS_BIOS_DAP - ($ - $$)) db 0
 
 ; Pad Low Stub to exact 1,520 bytes (0x05F0 = LOW_STUB_PARAS * 16)
 times (LOW_STUB_PARAS * 16 - ($ - $$)) db 0
