@@ -323,6 +323,7 @@ int10_handler:
     loop .cp_rm_modes
     mov word [cs:bx], 0xFFFF
 .rm_modes_ok:
+    mov ax, 0x004F                      ; Restore success status clobbered by lodsw!
     mov word [es:di + 0x0E], rom_mode_copy
     mov      [es:di + 0x10], cs
     mov word [es:di + 0x14], 0x0200     ; VBE 2.0 OemSoftwareRev
@@ -367,7 +368,7 @@ int10_handler:
     cmp ax, 0x004F
     jne .enh_ret
     cmp dword [cs:lfb_phys_addr], 0
-    je .enh_ret
+    je .clear_lfb_bit
     ; Only advertise LFB on supported packed/direct graphics modes (1 plane, non-planar!)
     test word [es:di + 0x00], 0x0001
     jz .enh_ret
@@ -380,6 +381,10 @@ int10_handler:
     mov eax, [cs:lfb_phys_addr]
     mov [es:di + 0x28], eax             ; Populate PhysBasePtr!
     pop eax
+    iret
+.clear_lfb_bit:
+    and word [es:di + 0x00], ~0x0080
+    mov dword [es:di + 0x28], 0
 .enh_ret:
     iret
 
@@ -1497,6 +1502,13 @@ vbe_driver_init:
     mov ax, 0x2510
     int 0x21
 
+    ; For non-BGA cards, prefer the video BIOS's own native VBE 2.0 LFB PhysBasePtr
+    ; (e.g., Matrox Mystique / Millennium / Riva / Banshee place MMIO in BAR0 and LFB in BAR1).
+    cmp byte [chipset_type], CHIP_BGA
+    je .skip_rom_lfb_probe
+    call probe_rom_native_lfb
+.skip_rom_lfb_probe:
+
     ; Never advertise an unverified Linear Framebuffer: set an LFB mode through the
     ; full handler path and prove the aperture really decodes VRAM, else run banked-only.
     call verify_lfb_works
@@ -1524,6 +1536,43 @@ vbe_driver_init:
     mov es, ax
     mov byte [es:LS_VBE_LOADED], 1
 
+    pop es
+    pop ds
+    popad
+    ret
+
+; -----------------------------------------------------------------------------
+; probe_rom_native_lfb: Queries the underlying video BIOS directly (4F01h mode 0101h)
+; for a native VBE 2.0 LFB PhysBasePtr before verify_lfb_works runs. Cards like
+; Matrox Mystique/Millennium put MMIO regs in BAR0 and the real LFB in BAR1.
+; -----------------------------------------------------------------------------
+probe_rom_native_lfb:
+    pushad
+    push ds
+    push es
+    push cs
+    pop ds
+    push cs
+    pop es
+    cld
+    mov di, init_vbe_mode_buf
+    mov cx, 128
+    xor ax, ax
+    rep stosw
+    mov ax, 0x4F01
+    mov cx, 0x0101
+    mov di, init_vbe_mode_buf
+    pushf
+    call far [old_int10_off]
+    cmp ax, 0x004F
+    jne .done
+    test word [init_vbe_mode_buf + 0x00], 0x0080
+    jz .done
+    mov eax, [init_vbe_mode_buf + 0x28]
+    cmp eax, 0x00100000
+    jb .done
+    mov [lfb_phys_addr], eax
+.done:
     pop es
     pop ds
     popad
@@ -1801,6 +1850,7 @@ print_hex32_dos:
     ret
 
 detected_pci_vid    dw 0
+init_vbe_mode_buf   times 256 db 0
 msg_bga_ok          db '  [JLITVBE] UniVBE 2.0/3.0 Loaded in UMB (Bochs/QEMU SVGA, LFB=0x$'
 msg_cirrus_ok       db '  [JLITVBE] UniVBE 2.0/3.0 Loaded in UMB (Cirrus GD54xx SVGA, LFB=0x$'
 msg_s3_ok           db '  [JLITVBE] UniVBE 2.0/3.0 Loaded in UMB (S3 Trio/ViRGE SVGA, LFB=0x$'

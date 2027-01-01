@@ -1197,6 +1197,130 @@ probe_legacy_sb_irq_f2:
     mov cx, 2500
     call pnp_io_delay
 
+    mov al, [cs:probed_irq_hit]
+    test al, al
+    jz .probe_dma
+    mov [cs:sb_irq], al
+
+.probe_dma:
+    ; Probe 8-bit DMA channel (1, 3, 0) using a 1-byte silent 0x14 playback.
+    ; All candidate IRQ vectors (2, 5, 7, 9, 10) are still hooked and unmasked.
+    push cs
+    pop ds
+    mov si, sb_dma_probe_list
+.dma_try:
+    lodsb
+    cmp al, 0xFF
+    je .dma_done
+    mov [cs:prb_dma_cur], al
+    push si
+
+    ; Reset DSP cleanly before each attempt and keep speaker muted during probe
+    call sb_reset_dsp
+    jc .dma_next_pop
+    mov al, 0xD3                ; Speaker off during probe
+    call sb_write_dsp
+    mov al, 0x40                ; Set Time Constant
+    call sb_write_dsp
+    mov al, 0xD2                ; ~22050 Hz (1 sample ~45 us)
+    call sb_write_dsp
+
+    mov byte [cs:probed_irq_hit], 0
+
+    ; Compute 20-bit physical address of CS:sb_dma_silence_byte (1 byte never crosses 64 KB)
+    xor eax, eax
+    mov ax, cs
+    shl eax, 4
+    xor ebx, ebx
+    mov bx, sb_dma_silence_byte
+    add eax, ebx
+    mov ebx, eax                ; EBX = 20-bit physical address
+
+    ; Mask candidate channel while programming 8237A #1
+    mov al, [cs:prb_dma_cur]
+    or al, 0x04
+    out 0x0A, al
+
+    ; Program 8237A #1 mode (Single, Increment, No auto-init, Read mem -> dev)
+    mov al, [cs:prb_dma_cur]
+    or al, 0x48
+    out 0x0B, al
+
+    ; Lookup addr, count (=addr+1), and page ports for channel [prb_dma_cur]
+    movzx di, byte [cs:prb_dma_cur]
+    movzx si, byte [cs:prb_dma_page_ports + di]
+    shl di, 1
+    mov dx, [cs:prb_dma_addr_ports + di]
+
+    ; Clear flip-flop, write 16-bit base offset
+    xor al, al
+    out 0x0C, al
+    mov al, bl
+    out dx, al
+    mov al, bh
+    out dx, al
+
+    ; Write 16-bit count-1 = 0 (1 byte)
+    inc dx                      ; count port = addr port + 1
+    xor al, al
+    out 0x0C, al
+    out dx, al
+    out dx, al
+
+    ; Write DMA page register (bits 16..23 of physical address)
+    mov dx, si
+    mov eax, ebx
+    shr eax, 16
+    out dx, al
+
+    ; Unmask candidate DMA channel
+    mov al, [cs:prb_dma_cur]
+    out 0x0A, al
+
+    ; Trigger 1-byte 8-bit single-cycle DMA playback (Command 0x14, len-1 = 0x0000)
+    mov al, 0x14
+    call sb_write_dsp
+    xor al, al
+    call sb_write_dsp
+    xor al, al
+    call sb_write_dsp
+
+    ; Wait for DMA completion IRQ (~45 us on real/emulated hardware; allow generous timeout)
+    mov cx, 4000
+.dma_wait:
+    cmp byte [cs:probed_irq_hit], 0
+    jne .dma_hit
+    in al, 0x80
+    loop .dma_wait
+
+    ; Miss: mask candidate DMA channel and try next
+    mov al, [cs:prb_dma_cur]
+    or al, 0x04
+    out 0x0A, al
+.dma_next_pop:
+    pop si
+    jmp .dma_try
+
+.dma_hit:
+    mov al, [cs:prb_dma_cur]
+    or al, 0x04                 ; Mask DMA channel now that transfer finished
+    out 0x0A, al
+    mov al, [cs:prb_dma_cur]
+    mov [cs:sb_dma8], al
+    mov [cs:sb_dma16], al
+    mov al, [cs:probed_irq_hit]
+    test al, al
+    jz .dma_hit_pop
+    mov [cs:sb_irq], al
+.dma_hit_pop:
+    pop si
+
+.dma_done:
+    ; Leave DSP cleanly reset with speaker re-enabled for mixer setup & games
+    call sb_reset_dsp
+    mov al, 0xD1
+    call sb_write_dsp
+
     cli
     mov eax, [cs:prb_old_0a]
     mov [es:0x0A * 4], eax
@@ -1263,6 +1387,11 @@ probe_legacy_sb_irq_f2:
     iret
 
 probed_irq_hit  db 0
+prb_dma_cur     db 0
+sb_dma_silence_byte db 0x80
+sb_dma_probe_list   db 1, 3, 0, 0xFF
+prb_dma_addr_ports  dw 0x0000, 0x0002, 0x0004, 0x0006
+prb_dma_page_ports  db 0x87, 0x83, 0x81, 0x82
 prb_pic1        db 0
 prb_pic2        db 0
 prb_old_0a      dd 0

@@ -2908,7 +2908,19 @@ cmd_if:
 
 .cond_errlvl:
     add sp, 2                   ; Discard saved SI
-    mov si, bx                  ; SI -> <number> <cmd>
+    mov si, bx                  ; SI -> [==] <number> <cmd>
+.el_skip_eq:
+    mov al, [si]
+    cmp al, ' '
+    je .el_sk_adv
+    cmp al, 9
+    je .el_sk_adv
+    cmp al, '='
+    jne .el_sk_done
+.el_sk_adv:
+    inc si
+    jmp .el_skip_eq
+.el_sk_done:
     mov di, tok1_buf
     call get_token              ; tok1_buf = decimal threshold, SI -> <cmd>
     push si

@@ -9,13 +9,15 @@
 ;   0x0000..0x03FF : Cached FAT12/FAT16 2-sector window (1 KB)
 ;   0x0400..0x05FF : Directory / Metadata sector buffer (512 B)
 ;   0x0600..0x07FF : File I/O bounce buffer (512 B)
-;   0x0800..0x0FE0 : Dedicated <1 MB BIOS INT 13h stack (~2 KB)
+;   0x0800..0x0AE0 : Dedicated <1 MB BIOS INT 13h stack (736 B)
+;   0x0B00..0x0FE0 : Dedicated <1 MB INT 21h kernel stack (1,248 B)
 ; =============================================================================
 
-%define DBUF_FAT_OFF        0x0000
-%define DBUF_DIR_OFF        0x0400
-%define DBUF_DATA_OFF       0x0600
-%define DBUF_BIOS_STACK_TOP 0x0FE0
+%define DBUF_FAT_OFF          0x0000
+%define DBUF_DIR_OFF          0x0400
+%define DBUF_DATA_OFF         0x0600
+%define DBUF_BIOS_STACK_TOP   0x0AE0
+%define DBUF_INT21_STACK_TOP  0x0FE0
 
 ; Per-Volume 44-byte Descriptor Offsets (Matches active_vol_state layout 1:1!)
 %define VD_MOUNTED          0   ; byte (0=unmounted, 1=mounted)

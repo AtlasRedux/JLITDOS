@@ -1262,8 +1262,38 @@ hma_int2f_handler:
 ; Main MS-DOS 6.22 INT 21h Dispatcher
 ; =============================================================================
 hma_int21_handler:
-    sti
+    ; Switch to dedicated <1 MB UMB INT 21h stack (fat_buf_seg:0B00..0FE0, 1,248 B)
+    ; so callers with tiny stacks (e.g. DOS/4GW stub ~140 B calling AX=4B03h) never
+    ; overflow! Only 6 bytes (CPU IRET frame) stay on the caller's stack.
+    cli
     cld
+    mov [cs:i21_tmp_ax], ax
+    mov ax, [cs:fat_buf_seg]
+    test ax, ax
+    jz .no_kstk
+    mov [cs:i21_tmp_ss], ss
+    cmp [cs:i21_tmp_ss], ax
+    je .no_kstk
+    cmp word [cs:i21_kstack_top], 0x0BC0
+    jb .no_kstk
+
+    mov [cs:i21_tmp_sp], sp
+    mov [cs:i21_tmp_ds], ds
+    mov [cs:i21_tmp_si], si
+    mov ss, ax
+    mov sp, [cs:i21_kstack_top]
+    push word [cs:i21_tmp_ss]       ; [bp + 40] = caller SS
+    push word [cs:i21_tmp_sp]       ; [bp + 38] = caller SP (points to IP, CS, FLAGS)
+    mov ds, [cs:i21_tmp_ss]
+    mov si, [cs:i21_tmp_sp]
+    push word [ds:si + 4]           ; [bp + 36] = copy of FLAGS
+    push word [ds:si + 2]           ; [bp + 34] = copy of CS
+    push word [ds:si + 0]           ; [bp + 32] = copy of IP
+    mov si, [cs:i21_tmp_si]
+    mov ds, [cs:i21_tmp_ds]
+.no_kstk:
+    mov ax, [cs:i21_tmp_ax]
+    sti
     push es
     push ds
     push edi
@@ -1323,7 +1353,7 @@ hma_int21_handler:
     cmp ah, 0x2C
     je near .fn_2c_get_time
     cmp ah, 0x2D
-    je near .fn_2b_set_date
+    je near .fn_2d_set_time
     cmp ah, 0x2F
     je near .fn_2f_get_dta
     cmp ah, 0x30
@@ -1338,6 +1368,8 @@ hma_int21_handler:
     je near .fn_35_get_vec
     cmp ah, 0x36
     je near .fn_36_disk_free
+    cmp ah, 0x37
+    je near .fn_37_switchar
     cmp ah, 0x38
     je near .fn_38_country
     cmp ah, 0x39
@@ -1398,10 +1430,16 @@ hma_int21_handler:
     je near .fn_57_ftime
     cmp ah, 0x58
     je near .fn_58_mem_strat
+    cmp ah, 0x5A
+    je near .fn_5a_create_temp
     cmp ah, 0x5B
     je near .fn_3c_create
+    cmp ah, 0x60
+    je near .fn_unimpl_err
     cmp ah, 0x62
     je near .fn_51_get_psp
+    cmp ah, 0x65
+    je near .fn_unimpl_err
     cmp ah, 0x67
     je near .fn_67_handles
     cmp ah, 0x68
@@ -1429,6 +1467,33 @@ hma_int21_handler:
     mov ax, LOW_STUB_SEG
     mov ds, ax
     dec byte [ds:LS_INDOS_FLAG]
+    cli
+    mov ax, ss
+    cmp ax, [cs:fat_buf_seg]
+    jne .exit_direct
+    mov ax, bp
+    add ax, 42
+    cmp ax, [cs:i21_kstack_top]
+    jne .exit_direct
+    mov ax, [ss:bp + FR_FLAGS]
+    mov ds, [ss:bp + 40]            ; caller SS
+    mov si, [ss:bp + 38]            ; caller SP
+    mov [ds:si + 4], ax             ; propagate updated FLAGS (CF, etc.)
+    mov [cs:i21_tmp_ss], ds
+    mov [cs:i21_tmp_sp], si
+    pop ebp
+    pop eax
+    pop ebx
+    pop ecx
+    pop edx
+    pop esi
+    pop edi
+    pop ds
+    pop es
+    mov ss, [cs:i21_tmp_ss]
+    mov sp, [cs:i21_tmp_sp]
+    iret
+.exit_direct:
     pop ebp
     pop eax
     pop ebx
@@ -1643,7 +1708,42 @@ hma_int21_handler:
     jmp .exit_ok
 
 .fn_2b_set_date:
-    mov byte [ss:bp + FR_AX], 0
+    ; Validate MS-DOS date range (CX=1980..2099, DH=1..12, DL=1..31) so DESQview/
+    ; vendor probes like AX=2B01h CX='DE' DX='SQ' properly get AL=0FFh!
+    mov cx, [ss:bp + FR_CX]
+    mov dx, [ss:bp + FR_DX]
+    cmp cx, 1980
+    jb .invalid_dt
+    cmp cx, 2099
+    ja .invalid_dt
+    cmp dh, 1
+    jb .invalid_dt
+    cmp dh, 12
+    ja .invalid_dt
+    cmp dl, 1
+    jb .invalid_dt
+    cmp dl, 31
+    ja .invalid_dt
+    mov byte [ss:bp + FR_AX], 0x00
+    jmp .exit_ok
+
+.fn_2d_set_time:
+    ; Validate MS-DOS time range (CH=0..23, CL=0..59, DH=0..59, DL=0..99)
+    mov cx, [ss:bp + FR_CX]
+    mov dx, [ss:bp + FR_DX]
+    cmp ch, 23
+    ja .invalid_dt
+    cmp cl, 59
+    ja .invalid_dt
+    cmp dh, 59
+    ja .invalid_dt
+    cmp dl, 99
+    ja .invalid_dt
+    mov byte [ss:bp + FR_AX], 0x00
+    jmp .exit_ok
+
+.invalid_dt:
+    mov byte [ss:bp + FR_AX], 0xFF
     jmp .exit_ok
 
 .fn_2c_get_time:
@@ -1698,6 +1798,28 @@ hma_int21_handler:
     mov word [ss:bp + FR_BX], LS_INDOS_FLAG
     jmp .exit_ok
 
+.fn_37_switchar:
+    ; AL=00h: Get switch character -> DL, AL=00h (preserve CF)
+    ; AL=01h: Set switch character <- DL, AL=00h (preserve CF)
+    ; Other AL: return AL=FFh (preserve CF)
+    mov al, [ss:bp + FR_AX]
+    cmp al, 0x00
+    je .sw_get
+    cmp al, 0x01
+    je .sw_set
+    mov byte [ss:bp + FR_AX], 0xFF
+    jmp .exit_keep_cf
+.sw_get:
+    mov al, [cs:dos_switchar]
+    mov [ss:bp + FR_DX], al
+    mov byte [ss:bp + FR_AX], 0x00
+    jmp .exit_keep_cf
+.sw_set:
+    mov al, [ss:bp + FR_DX]
+    mov [cs:dos_switchar], al
+    mov byte [ss:bp + FR_AX], 0x00
+    jmp .exit_keep_cf
+
 .fn_38_country:
     cmp dx, 0xFFFF
     je .country_set_err
@@ -1715,8 +1837,10 @@ hma_int21_handler:
     mov byte [es:di + 13], ':'
     mov word [es:di + 0x12], LS_CASEMAP_FAR
     mov word [es:di + 0x14], LOW_STUB_SEG
+    mov word [ss:bp + FR_AX], 1
     mov word [ss:bp + FR_BX], 1
     jmp .exit_ok
+.fn_unimpl_err:
 .country_set_err:
     mov ax, ERR_INVALID_FUNC
     jmp .exit_err
@@ -2257,6 +2381,101 @@ hma_int21_handler:
     jmp .fn_3d_open_core
 .ext_open_inv:
     mov ax, ERR_INVALID_FUNC
+    jmp .exit_err
+
+.fn_5a_create_temp:
+    ; DS:DX = ASCIZ directory path (with >= 13 bytes trailing room), CX = attributes
+    mov al, [ss:bp + FR_CX]
+    mov [cs:tmp_create_attr], al
+    mov byte [cs:tmp_open_mode], 2      ; Always open Read/Write
+    mov si, dx
+.t5a_find_end:
+    cmp byte [ds:si], 0
+    je .t5a_at_end
+    inc si
+    jmp .t5a_find_end
+.t5a_at_end:
+    mov [cs:t5a_orig_nul], si
+    mov di, si
+    cmp si, dx
+    je .t5a_gen_init
+    mov al, [ds:si - 1]
+    cmp al, '\'
+    je .t5a_gen_init
+    cmp al, '/'
+    je .t5a_gen_init
+    mov byte [ds:di], '\'
+    inc di
+.t5a_gen_init:
+    mov [cs:t5a_name_ptr], di
+    ; Mix HMA counter with BIOS tick count for uniqueness across runs
+    push es
+    xor ax, ax
+    mov es, ax
+    mov ax, [es:0x046C]
+    pop es
+    xor [cs:temp_file_seq], ax
+    mov cx, 256
+.t5a_try:
+    push cx
+    inc word [cs:temp_file_seq]
+    mov ax, [cs:temp_file_seq]
+    mov di, [cs:t5a_name_ptr]
+    mov byte [ds:di + 0], 'J'
+    mov byte [ds:di + 1], 'L'
+    mov byte [ds:di + 2], 'T'
+    mov byte [ds:di + 3], '0'
+    ; Format AX as 4 uppercase hex digits at [ds:di+4..di+7] + NUL
+    push bx
+    mov cx, 4
+    add di, 4
+.t5a_hex:
+    rol ax, 4
+    mov bl, al
+    and bl, 0x0F
+    add bl, '0'
+    cmp bl, '9'
+    jbe .t5a_hd
+    add bl, 7
+.t5a_hd:
+    mov [ds:di], bl
+    inc di
+    loop .t5a_hex
+    mov byte [ds:di], 0
+    pop bx
+
+    mov word [cs:dir_start_idx], 0
+    mov byte [cs:dir_want_vol], 0
+    call fat_resolve_parent
+    jc .t5a_fail_pop
+    cmp byte [cs:active_vol_idx], 3
+    je .t5a_acc_pop
+    cmp byte [cs:path_is_root], 1
+    je .t5a_acc_pop
+    call fat_validate_exact_name11
+    jc .t5a_pnf_pop
+    mov di, ax                  ; DI = parent dir cluster
+    mov si, fat_name11
+    call fat_find_in_dir
+    jnc .t5a_exists
+    pop cx
+    jmp .create_new_ent
+.t5a_exists:
+    pop cx
+    loop .t5a_try
+    mov si, [cs:t5a_orig_nul]
+    mov byte [ds:si], 0
+    mov ax, ERR_ACCESS_DENIED
+    jmp .exit_err
+.t5a_acc_pop:
+    mov ax, ERR_ACCESS_DENIED
+    jmp .t5a_fail_pop
+.t5a_pnf_pop:
+    mov ax, ERR_PATH_NOT_FOUND
+.t5a_fail_pop:
+    pop cx
+    mov si, [cs:t5a_orig_nul]
+    mov byte [ds:si], 0
     jmp .exit_err
 
 .fn_3c_create:
@@ -2996,6 +3215,7 @@ hma_int21_handler:
     inc si
     inc di
     loop .ren_cp
+    mov eax, [cs:ren_old_lba]         ; Restore LBA (AL was clobbered by .ren_cp!)
     mov bx, DBUF_DIR_OFF
     call disk_write_sector
     jmp .exit_ok
@@ -3773,6 +3993,15 @@ hma_int21_handler:
     mov es, [ds:LS_CUR_PSP]             ; Parent PSP
     mov [es:0x002E], sp
     mov [es:0x0030], ss
+    mov ax, ss
+    cmp ax, [cs:fat_buf_seg]
+    jne .lcp_no_kstk
+    mov ax, sp
+    add ax, 42
+    cmp ax, [cs:i21_kstack_top]
+    jne .lcp_no_kstk
+    mov [cs:i21_kstack_top], sp         ; Reserve parent's 42-byte EXEC frame
+.lcp_no_kstk:
     mov ax, [ds:LS_CUR_DTA_OFF]
     mov [es:0x0038], ax
     mov ax, [ds:LS_CUR_DTA_SEG]
@@ -3934,6 +4163,33 @@ hma_int21_handler:
     mov bp, sp
     mov word [ss:bp + FR_AX], 0
     and byte [ss:bp + FR_FLAGS], 0xFE   ; CF = 0 on return from EXEC!
+    mov ax, ss
+    cmp ax, [cs:fat_buf_seg]
+    jne .rp_direct
+    cmp sp, [cs:i21_kstack_top]
+    jne .rp_direct
+    mov ax, bp
+    add ax, 42
+    mov [cs:i21_kstack_top], ax         ; Release parent's 42-byte EXEC frame
+    mov ax, [ss:bp + FR_FLAGS]
+    mov ds, [ss:bp + 40]                ; parent caller SS
+    mov si, [ss:bp + 38]                ; parent caller SP
+    mov [ds:si + 4], ax                 ; propagate CF=0
+    mov [cs:i21_tmp_ss], ds
+    mov [cs:i21_tmp_sp], si
+    pop ebp
+    pop eax
+    pop ebx
+    pop ecx
+    pop edx
+    pop esi
+    pop edi
+    pop ds
+    pop es
+    mov ss, [cs:i21_tmp_ss]
+    mov sp, [cs:i21_tmp_sp]
+    iret
+.rp_direct:
     pop ebp
     pop eax
     pop ebx
@@ -5128,9 +5384,19 @@ is_fcb_delim:
     ret
 
 ; --- INT 21h / EXEC State in HMA ---
+i21_kstack_top      dw DBUF_INT21_STACK_TOP
+i21_tmp_ax          dw 0
+i21_tmp_ss          dw 0
+i21_tmp_sp          dw 0
+i21_tmp_ds          dw 0
+i21_tmp_si          dw 0
+temp_file_seq       dw 0x1000
+t5a_orig_nul        dw 0
+t5a_name_ptr        dw 0
 pending_ext_key     db 0
 exec_subfn          db 0
 dpmi_auto_suppress  db 0
+dos_switchar        db '/'
 exec_child_ext      db 0
 term_is_tsr         db 0
 term_tsr_paras      dw 0
