@@ -33,14 +33,14 @@ JLITDOS tries to solve that at the OS level:
 ## Capabilities
 
 ### Kernel, memory and filesystems
-- **MS-DOS 6.22 API:** File and directory calls, SFT/JFT handles, MCB/PSP memory management, `EXEC` (`4B00h`), overlay loading (`4B03h`), extended open/create (`6Ch`), IOCTL (`44xxh`), and `MEM /C`.
+- **MS-DOS 6.22 API:** File and directory calls, SFT/JFT handles, MCB/PSP memory management, a dedicated re-entrant `INT 21h` kernel stack in UMB, `EXEC` (`4B00h`), overlay loading (`4B03h`), temp file creation (`5Ah`), `SWITCHAR` (`37h`), date/time range validation (`2Bh`/`2Dh`), extended open/create (`6Ch`), IOCTL (`44xxh`), and `MEM /C`.
 - **Memory management:** HMA kernel with automatic A20 handling (BIOS INT 15h, Fast A20 port `0x92`, and 8042 KBC fallback), hardware shadow-RAM UMBs, XMS 3.0 (tested with 64-128 MB), LIM EMS 4.0 (64 KB page frame, 4 MB backing store), and 32-bit DPMI 0.9.
-- **Filesystems:** FAT12 (floppies), FAT16 (hard disks up to 2 GB, with dual-FAT mirroring and a 1-sector HDD read cache), and ISO-9660 / High Sierra (`D:`) with MSCDEX v2.23 (`INT 2Fh AH=15h`) support.
+- **Filesystems:** FAT12 (720 KB and 1.44 MB floppies on `A:`), FAT16 (hard disks up to 2 GB, with dual-FAT mirroring and a 1-sector HDD read cache), and ISO-9660 / High Sierra (`D:`) with MSCDEX v2.23 (`INT 2Fh AH=15h`) support.
 
 ### Drivers
-- **`JLITVBE.SYS` (UMB):** VBE 2.0/3.0 layer with Linear Framebuffer support, 32-bit protected-mode interface (`4F0Ah`), and ROM-first plus VGA DAC palette fallback (`4F08h`/`4F09h`) for cards with VBE 1.2 BIOSes.
+- **`JLITVBE.SYS` (UMB):** VBE 2.0/3.0 layer with Linear Framebuffer support, native VBE 2.0 ROM `PhysBasePtr` detection (supports BAR1-LFB cards like Matrox Mystique), automatic clearing of LFB flags on banked-only cards, 32-bit protected-mode interface (`4F0Ah`), and ROM-first plus VGA DAC palette fallback (`4F08h`/`4F09h`) for cards with VBE 1.2 BIOSes.
 - **`JLITMOUS.SYS` (UMB):** PS/2 (IRQ 12) and Serial COM1 (IRQ 4) `INT 33h` mouse driver with mickeys, buttons, range limits, text/graphics cursor, and `AX=000Ch` user callbacks.
-- **`JLITSB.SYS` (0 B resident):** Sound Blaster / SB16 / AWE32 and ISA Plug-and-Play compatible card detection, DSP reset, mixer setup, OPL3 check, and `BLASTER=` setup.
+- **`JLITSB.SYS` (0 B resident):** Sound Blaster 2.0, SB Pro v2, SB16, AWE32, and ISA Plug-and-Play compatible card detection, IRQ and 8-bit DMA auto-probing for pre-SB16 cards, DSP reset, mixer setup, OPL3 check, and `BLASTER=` setup.
 - **`JLITCD.SYS` (UMB):** ATAPI IDE CD-ROM driver (`0x1F0`/`0x170`, master/slave) with a 2 KB sector cache, live disc eject and hot-swap detection (`TEST UNIT READY` / `REQUEST SENSE`), real ATAPI `READ TOC` (`0x43`), and RedBook CD audio (`PLAY AUDIO MSF` `0x47`, `PAUSE/RESUME` `0x4B`).
 - **`JLITKEYB.SYS` (UMB) + `KEYB.COM`:** 7 keyboard layouts (`US`, `NO`, `DK`, `SE`, `DE`, `UK`, `FR`), ISO 102-key, AltGr, dead keys, and automatic CP865 Nordic VGA font patching (`ø`/`Ø`) that reapplies after text-mode resets.
 
@@ -49,17 +49,29 @@ JLITDOS tries to solve that at the OS level:
 - **Installer, editor and disk tools:** `SETUP.EXE`, `SYS.COM`, `EDIT.COM`, `XCOPY.COM`, `DELTREE.COM`, `CHKDSK.COM` (with `/F` repair).
 - **Diagnostics and built-in games:** `SELFTEST.COM`, `VBETEST.COM`, `SBTEST.COM`, `CDTEST.COM`, `DPMITEST.EXE`, `STARBLIT.EXE` (256-color SVGA), and `STARBL32.EXE` (32-bit TrueColor LFB).
 
-## Commercial games tested so far (alpha)
+## Games, tools, and hardware tested so far (alpha)
 
+Full games:
 - **DOOM II:** Runs via DOS/4GW from HDD or directly off CD-ROM `D:` with SB16/OPL3 and mouse.
 - **Phantasmagoria (7-CD):** Runs with CD-ROM streaming, batch launcher, SVGA, mouse, and audio.
 - **Quake v1.06:** Runs via CWSDPMI/DJGPP with full XMS memory and VBE 2.0 640x400+ SVGA modes.
 - **Grand Theft Auto (3dfx):** Runs with Voodoo 1 Glide hardware acceleration.
 - **Carmageddon:** Installs from CD-ROM via `MOREINST.EXE` and runs races in both software mode (`CARMA.EXE`) and 3dfx Voodoo 2 hardware mode (`VOODO2C.EXE`).
 
+Commercial demos, utilities, and demoscene titles tested across 86Box hardware profiles:
+- **3D, action, racing, and adventure demos:** Tomb Raider, Destruction Derby 2, The Need for Speed, IndyCar Racing 2, Hexen, Heretic, Descent 1.1, Star Wars: Dark Forces, Magic Carpet 2, Mortal Kombat 3, Rayman, FIFA 97, Tempest 2000, Mega Man X, Abuse, Full Throttle, Discworld, Bud Tucker, Capitalism, The Lion King, Earthworm Jim, Aladdin, Blake Stone, Dungeon Master II, TekWar, AMOK, Midnight Citadel, and Ms. Pac-Man.
+- **Tools, trackers, and demoscene:** DJGPP 2.01 / GCC 2.7.2.1, MicroEMACS 3.12, FastTracker 2.06, Cubic Player 1.6, ARJ 2.50a, PKZIP/PKSFX, BNU 1.70 FOSSIL TSR, AcidWarp, Daydream, Juice, Wolf4KB, Spark, and Debut64K.
+
+Hardware tested in 86Box:
+- **CPUs and RAM:** 486DX2-66 through Pentium MMX 200, with 4 MB to 128 MB RAM.
+- **Video:** S3 86c928, S3 Trio64, S3 ViRGE/DX, Cirrus Logic GD5446, Tseng ET4000/W32p, ATI Mach64GX, Matrox Mystique, and Trident TGUI9440.
+- **Sound:** Sound Blaster 2.0, Sound Blaster Pro v2 (`0x240` IRQ 7 DMA 3), Sound Blaster 16, SB16 PnP, AWE32, and soundless configs.
+- **Input and storage:** PS/2 and serial mice, primary and secondary ATAPI CD-ROM drives, and 720 KB / 1.44 MB FAT12 floppies on `A:`.
+
 ## Known alpha limitations
 
 - **DOS only:** Windows 3.1x and Windows 9x are not supported.
-- **Storage:** FAT12 and FAT16 up to 2 GB only (no FAT32 or long filenames).
+- **Storage and floppies:** FAT12 and FAT16 up to 2 GB only (no FAT32 or long filenames). Only floppy drive `A:` is implemented right now (`B:` is not supported yet).
+- **Borland 16-bit DPMI (`DPMI16BI.OVL`):** Titles relying on this 16-bit runtime (such as Jazz Jackrabbit, Tyrian, and Chasm: The Rift) currently stall or reset.
 - **Missing DOS corners:** Uncommon `INT 21h`/`INT 2Fh` calls, old FCB-based DOS 1.x programs, IPX/networking, and third-party memory managers (`EMM386`, `QEMM`) are not implemented or expected to work.
 - **Hardware coverage:** Tested across several 486 and Pentium-class setups in 86Box and QEMU, but untested motherboards and expansion cards may still expose chipset or BIOS quirks.
