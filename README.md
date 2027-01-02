@@ -55,7 +55,7 @@ Commercial demos, utilities, and demoscene titles tested across 86Box profiles:
 
 Hardware tested in 86Box:
 - **CPUs and RAM:** 486DX2-66 through Pentium MMX 200, with 4 MB to 128 MB RAM.
-- **Video:** S3 86c928, S3 Trio64, S3 ViRGE/DX, Cirrus Logic GD5446, Tseng ET4000/W32p, ATI Mach64GX, Matrox Mystique, and Trident TGUI9440.
+- **Video:** S3 86c928, S3 Trio64, S3 ViRGE/DX, Cirrus Logic GD5446, Tseng ET4000/W32p, ATI Mach64GX, Matrox Mystique, Matrox Millennium, Rendition Verite V2200, and Trident TGUI9440.
 - **Sound:** Sound Blaster 2.0, Sound Blaster Pro v2 (including non-default `0x240` IRQ 7 DMA 3), Sound Blaster 16, SB16 PnP, AWE32 / AWE32 PnP (with native EMU8000 init and `BLASTER` `E620`), and soundless configs.
 - **Input and storage:** PS/2 and serial mice, primary and secondary ATAPI CD-ROM drives, and 720 KB / 1.44 MB FAT12 floppies on `A:`.
 
