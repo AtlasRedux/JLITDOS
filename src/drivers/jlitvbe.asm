@@ -1433,8 +1433,12 @@ vbe_driver_init:
     je .found_s3
     cmp word [detected_pci_vid], 0x100C
     je .found_tseng
+    ; If PCI already identified a non-Tseng display controller (e.g. Matrox/ATI/Trident),
+    ; never poke legacy ISA Tseng ET4000 registers (0x3BF/0x3D8/0x3CD).
+    cmp word [detected_pci_vid], 0
+    jne .use_rom_passthru
 
-    ; 3. Probe Tseng ET4000 port 0x3CD read/write
+    ; 3. Probe ISA Tseng ET4000 port 0x3CD read/write
     mov dx, 0x03BF
     mov al, 0x03
     out dx, al
@@ -1452,6 +1456,7 @@ vbe_driver_init:
     out dx, al
     je .found_tseng
 
+.use_rom_passthru:
     mov byte [chipset_type], CHIP_ROM_PASSTHRU
     mov dx, msg_rom_ok
     jmp .install_hook
@@ -1504,14 +1509,20 @@ vbe_driver_init:
 
     ; For non-BGA cards, prefer the video BIOS's own native VBE 2.0 LFB PhysBasePtr
     ; (e.g., Matrox Mystique / Millennium / Riva / Banshee place MMIO in BAR0 and LFB in BAR1).
+    mov byte [rom_native_lfb], 0
     cmp byte [chipset_type], CHIP_BGA
     je .skip_rom_lfb_probe
     call probe_rom_native_lfb
 .skip_rom_lfb_probe:
 
-    ; Never advertise an unverified Linear Framebuffer: set an LFB mode through the
-    ; full handler path and prove the aperture really decodes VRAM, else run banked-only.
+    ; Never advertise an unverified PCI-synthesized Linear Framebuffer: set an LFB mode
+    ; through the full handler path and prove the aperture decodes VRAM, else run banked-only.
+    ; Skip the boot-time 4101h mode switch when the card's own native VBE 2.0 BIOS already
+    ; reported a valid LFB (avoids boot screen flashes/artifacts on Matrox Millennium/etc.).
+    cmp byte [rom_native_lfb], 1
+    je .skip_lfb_verify
     call verify_lfb_works
+.skip_lfb_verify:
 
     ; Print detected chipset message + verified LFB address via DOS INT 21h AH=09h
     mov dx, [init_msg_ptr]
@@ -1555,6 +1566,23 @@ probe_rom_native_lfb:
     push cs
     pop es
     cld
+    ; First confirm the underlying video BIOS itself is native VBE 2.0+ (4F00h)
+    mov di, init_vbe_mode_buf
+    mov cx, 256
+    xor ax, ax
+    rep stosw
+    mov dword [init_vbe_mode_buf], 'VBE2'
+    mov ax, 0x4F00
+    mov di, init_vbe_mode_buf
+    pushf
+    call far [old_int10_off]
+    cmp ax, 0x004F
+    jne .done
+    cmp dword [init_vbe_mode_buf + 0x00], 'VESA'
+    jne .done
+    cmp word [init_vbe_mode_buf + 0x04], 0x0200
+    jb .done
+
     mov di, init_vbe_mode_buf
     mov cx, 128
     xor ax, ax
@@ -1572,6 +1600,7 @@ probe_rom_native_lfb:
     cmp eax, 0x00100000
     jb .done
     mov [lfb_phys_addr], eax
+    mov byte [rom_native_lfb], 1
 .done:
     pop es
     pop ds
@@ -1850,7 +1879,8 @@ print_hex32_dos:
     ret
 
 detected_pci_vid    dw 0
-init_vbe_mode_buf   times 256 db 0
+rom_native_lfb      db 0
+init_vbe_mode_buf   times 512 db 0
 msg_bga_ok          db '  [JLITVBE] UniVBE 2.0/3.0 Loaded in UMB (Bochs/QEMU SVGA, LFB=0x$'
 msg_cirrus_ok       db '  [JLITVBE] UniVBE 2.0/3.0 Loaded in UMB (Cirrus GD54xx SVGA, LFB=0x$'
 msg_s3_ok           db '  [JLITVBE] UniVBE 2.0/3.0 Loaded in UMB (S3 Trio/ViRGE SVGA, LFB=0x$'
