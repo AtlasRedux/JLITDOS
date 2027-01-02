@@ -47,6 +47,7 @@ Full games tested in 86Box and QEMU:
 - **Quake v1.06** (CWSDPMI/DJGPP, XMS, VBE 2.0 640x400+ SVGA)
 - **Grand Theft Auto** (3dfx Voodoo 1 Glide)
 - **Carmageddon** (CD-ROM installer, software mode `CARMA.EXE`, and 3dfx Voodoo 2 `VOODO2C.EXE`)
+- **Tex Murphy: The Pandora Directive** (6-CD DOS/4GW, CD-ROM installer, SVGA FMV, 3D navigation, and AWE32 EMU8000 audio)
 
 Commercial demos, utilities, and demoscene titles tested across 86Box profiles:
 - **3D, action, racing, and adventure demos:** Tomb Raider, Destruction Derby 2, The Need for Speed, IndyCar Racing 2, Hexen, Heretic, Descent 1.1, Star Wars: Dark Forces, Magic Carpet 2, Mortal Kombat 3, Rayman, FIFA 97, Tempest 2000, Mega Man X, Abuse, Full Throttle, Discworld, Bud Tucker, Capitalism, The Lion King, Earthworm Jim, Aladdin, Blake Stone, Dungeon Master II, TekWar, AMOK, Midnight Citadel, and Ms. Pac-Man.
@@ -55,7 +56,7 @@ Commercial demos, utilities, and demoscene titles tested across 86Box profiles:
 Hardware tested in 86Box:
 - **CPUs and RAM:** 486DX2-66 through Pentium MMX 200, with 4 MB to 128 MB RAM.
 - **Video:** S3 86c928, S3 Trio64, S3 ViRGE/DX, Cirrus Logic GD5446, Tseng ET4000/W32p, ATI Mach64GX, Matrox Mystique, and Trident TGUI9440.
-- **Sound:** Sound Blaster 2.0, Sound Blaster Pro v2 (including non-default `0x240` IRQ 7 DMA 3), Sound Blaster 16, SB16 PnP, AWE32, and soundless configs.
+- **Sound:** Sound Blaster 2.0, Sound Blaster Pro v2 (including non-default `0x240` IRQ 7 DMA 3), Sound Blaster 16, SB16 PnP, AWE32 / AWE32 PnP (with native EMU8000 init and `BLASTER` `E620`), and soundless configs.
 - **Input and storage:** PS/2 and serial mice, primary and secondary ATAPI CD-ROM drives, and 720 KB / 1.44 MB FAT12 floppies on `A:`.
 
 Current known limitations include Borland 16-bit DPMI (`DPMI16BI.OVL`) games (such as Jazz Jackrabbit, Tyrian, and Chasm: The Rift), no `B:` floppy drive support yet, and no Windows 3.1x/9x, FAT32, or long filename support.
