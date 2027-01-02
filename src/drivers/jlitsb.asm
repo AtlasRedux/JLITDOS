@@ -178,6 +178,9 @@ sb_driver_init:
     mov ax, 0xEE28
     call sb_mixer_write
 
+    ; Probe & initialize Creative EMU8000 Wavetable Synth (SB AWE32 / AWE64) if SB16+
+    call probe_and_init_emu8000
+
     ; Store detected parameters in JLITDOS Low Stub
     mov ax, LOW_STUB_SEG
     mov es, ax
@@ -235,6 +238,16 @@ sb_driver_init:
     int 0x21
 .print_end:
     mov dx, msg_sb_suffix
+    mov ah, 0x09
+    int 0x21
+    cmp word [awe_base], 0
+    je .done
+    mov dx, msg_awe_prefix
+    mov ah, 0x09
+    int 0x21
+    mov ax, [awe_base]
+    call print_hex12
+    mov dx, msg_awe_suffix
     mov ah, 0x09
     int 0x21
     jmp .done
@@ -515,9 +528,34 @@ inject_blaster_env:
     mov byte  [es:di + 4], '0'
     add di, 5
 .emit_t6:
+    ; If EMU8000 (AWE32/AWE64) detected, emit " E<hex3>" (e.g. " E620") before " T6"
+    cmp word [awe_base], 0
+    je .no_emit_awe
+    mov ax, 'E' * 256 + ' '
+    stosw
+    mov bx, [awe_base]
+    mov al, bh
+    and al, 0x0F
+    call .hex_nib_to_es_di
+    mov al, bl
+    shr al, 4
+    call .hex_nib_to_es_di
+    mov al, bl
+    and al, 0x0F
+    call .hex_nib_to_es_di
+.no_emit_awe:
     mov dword [es:di], ' T6'
     add di, 3
     jmp short .write_m_env
+
+.hex_nib_to_es_di:
+    cmp al, 10
+    jb .hn_dig
+    add al, 7
+.hn_dig:
+    add al, '0'
+    stosb
+    ret
 
 .fmt_sb_legacy:
     mov ax, 'T' * 256 + ' '
@@ -804,6 +842,7 @@ pnp_parse_card:
     loop .skip_hdr
     mov byte [pnp_ld_active], 0
     mov byte [pnp_ld_idx], 0xFF
+    mov byte [pnp_found_any], 0
 
 .tag_lp:
     call pnp_read_res
@@ -868,11 +907,19 @@ pnp_parse_card:
     jmp .tag_lp
 
 .end_tag:
-    jmp pnp_try_activate_ld     ; Returns CF to our caller
+    call pnp_try_activate_ld
+    jc .end_chk
+    mov byte [pnp_found_any], 1
+.end_chk:
+    cmp byte [pnp_found_any], 0
+    jne .ok
+    jmp .fail
 
 .ld_tag:
     call pnp_try_activate_ld
-    jnc .ok
+    jc .ld_next
+    mov byte [pnp_found_any], 1
+.ld_next:
     inc byte [pnp_ld_idx]
     mov byte [pnp_ld_active], 1
     xor ax, ax
@@ -912,10 +959,19 @@ pnp_parse_card:
     test bx, bx
     jnz .io_pick
     cmp byte [pnp_desc + 6], 16 ; First I/O range = 16 ports able to decode 0x220?
-    jne .io_pick
+    jne .io_chk_awe
     cmp si, 0x0220
-    ja .io_pick
+    ja .io_chk_awe
     cmp dx, 0x0220
+    jb .io_chk_awe
+    mov byte [pnp_is_sb], 1
+    jmp short .io_pick
+.io_chk_awe:
+    cmp byte [pnp_desc + 6], 4  ; EMU8000 WaveTable LD = 4-port range covering 0x620?
+    jne .io_pick
+    cmp si, 0x0620
+    ja .io_pick
+    cmp dx, 0x0620
     jb .io_pick
     mov byte [pnp_is_sb], 1
 .io_pick:
@@ -935,8 +991,15 @@ pnp_parse_card:
     test bx, bx
     jnz .fio_store
     cmp byte [pnp_desc + 2], 16
-    jne .fio_store
+    jne .fio_chk_awe
     cmp ax, 0x0220
+    jne .fio_chk_awe
+    mov byte [pnp_is_sb], 1
+    jmp short .fio_store
+.fio_chk_awe:
+    cmp byte [pnp_desc + 2], 4
+    jne .fio_store
+    cmp ax, 0x0620
     jne .fio_store
     mov byte [pnp_is_sb], 1
 .fio_store:
@@ -980,14 +1043,26 @@ pnp_parse_card:
     stc
     ret
 
-; Sets pnp_is_sb if pnp_desc[0..3] is EISA ID PNPB000..PNPB00F (bytes 41 D0 B0 0x)
+; Sets pnp_is_sb if pnp_desc[0..3] is EISA ID PNPB000..PNPB00F (41 D0 B0 0x)
+; or Creative WaveTable CTL0021..CTL0023 (0E 8C 00 21..23)
 pnp_check_sb_id:
     cmp word [pnp_desc], 0xD041
-    jne .r
+    jne .chk_ctl_wt
     cmp byte [pnp_desc + 2], 0xB0
     jne .r
     test byte [pnp_desc + 3], 0xF0
     jnz .r
+    mov byte [pnp_is_sb], 1
+    ret
+.chk_ctl_wt:
+    cmp word [pnp_desc], 0x8C0E
+    jne .r
+    cmp byte [pnp_desc + 2], 0x00
+    jne .r
+    cmp byte [pnp_desc + 3], 0x21
+    jb .r
+    cmp byte [pnp_desc + 3], 0x23
+    ja .r
     mov byte [pnp_is_sb], 1
 .r:
     ret
@@ -1403,6 +1478,7 @@ prb_old_72      dd 0
 pnp_csn         db 1
 pnp_ld_idx      db 0
 pnp_ld_active   db 0
+pnp_found_any   db 0
 pnp_is_sb       db 0
 pnp_dep         db 0            ; 0 = independent, 1 = first dependent set, 2 = later set (ignored)
 pnp_dep_seen    db 0
@@ -1415,13 +1491,15 @@ pnp_desc        times 8 db 0
 align 2
 pnp_io          times 8 dw 0
 pnp_rd_budget   dw 0
-pnp_io_pref     dw 0x0220, 0x0330, 0x0388, 0
+pnp_io_pref     dw 0x0220, 0x0330, 0x0388, 0x0620, 0x0A20, 0x0E20, 0
 pnp_irq_pref    db 5, 7, 10, 9, 11, 0xFF
 pnp_dma8_pref   db 1, 0, 3, 0xFF
 pnp_dma16_pref  db 5, 6, 7, 0xFF
 
 sb_ports_list   dw 0x0220, 0x0240, 0x0260, 0x0280, 0
+awe_ports_list  dw 0x0620, 0x0640, 0x0660, 0x0680, 0
 sb_base         dw 0x0220
+awe_base        dw 0
 sb_ver          dw 0
 sb_irq          db 5
 sb_dma8         db 1
@@ -1438,4 +1516,591 @@ msg_sb_hdma     db ' HDMA $'
 msg_sb_dsp      db ' DSP v$'
 msg_opl3_tag    db ' + Yamaha OPL3 FM$'
 msg_sb_suffix   db ' (0B RAM!)', 13, 10, '$'
+msg_awe_prefix  db '  [JLITSB]  Sound Blaster AWE32 EMU8000 @ 0x$'
+msg_awe_suffix  db ' Ready (0B RAM!)', 13, 10, '$'
 msg_opl_only    db '  [JLITSB]  Yamaha OPL3/AdLib FM Synth @ 0x388 Ready (0B RAM!)', 13, 10, '$'
+
+; =============================================================================
+; Sound Blaster AWE32 / AWE64 EMU8000 Detection & ADIP Hardware Initialization
+; =============================================================================
+; Data ports relative to [awe_base]:
+;   Data0   = base + 0x000 (32-bit voice regs)
+;   Data1   = base + 0x400 (16/32-bit voice, HWCF, SMA, INIT1/3)
+;   Data2   = base + 0x402 (16-bit envelope, INIT2/4, WC)
+;   Data3   = base + 0x800 (16-bit pitch/filter, U1)
+;   Pointer = base + 0x802 (16-bit: (reg << 5) | chan)
+; =============================================================================
+probe_and_init_emu8000:
+    pushad
+    push es
+    mov word [awe_base], 0
+    cmp byte [sb_ver + 1], 4
+    jb .done
+
+    ; Try sb_base + 0x400 first (e.g. 0x620 for 0x220)
+    mov ax, [sb_base]
+    add ax, 0x0400
+    mov bx, ax                  ; BX = already-tried primary port
+    call emu_detect_at_base
+    jnc .found
+
+    ; Scan standard EMU8000 ports (0x620, 0x640, 0x660, 0x680), skipping duplicate
+    mov si, awe_ports_list
+.scan_lp:
+    lodsw
+    test ax, ax
+    jz .done
+    cmp ax, bx
+    je .scan_lp
+    call emu_detect_at_base
+    jnc .found
+    jmp .scan_lp
+
+.found:
+    call emu_init_hw
+.done:
+    pop es
+    popad
+    ret
+
+; AX = candidate EMU8000 base port. Returns CF=0 if confirmed (kept in [awe_base]), CF=1 otherwise.
+emu_detect_at_base:
+    push bx
+    push dx
+    mov [awe_base], ax
+
+    ; 1. Read U1 (reg 7, ch 0 -> cmd 0xE0, Data3 +0x800) before any writes!
+    ;    Rejects floating 0xFFFF / 0x0000 cleanly.
+    mov al, 0xE0
+    mov dx, 0x0800
+    call emu_read16
+    and ax, 0x000F
+    cmp ax, 0x000C
+    jne .fail
+
+    ; 2. Initialize HWCF1/2/3 (HWCF3=0 mutes audio during init)
+    mov al, 0x3D                ; HWCF1
+    mov dx, 0x0400
+    mov bx, 0x0059
+    call emu_write16
+    mov al, 0x3E                ; HWCF2
+    mov bx, 0x0020
+    call emu_write16
+    mov al, 0x3F                ; HWCF3
+    xor bx, bx
+    call emu_write16
+
+    ; 3. Verify HWCF1 & HWCF2 readback signatures per ADIP / ALSA emu8000.c
+    mov al, 0x3D
+    call emu_read16
+    and ax, 0x007E
+    cmp ax, 0x0058
+    jne .fail
+
+    mov al, 0x3E
+    call emu_read16
+    and ax, 0x0003
+    cmp ax, 0x0003
+    jne .fail
+
+    clc
+    jmp short .out
+.fail:
+    mov word [awe_base], 0
+    stc
+.out:
+    pop dx
+    pop bx
+    ret
+
+; Full ADIP EMU8000 initialization (mirrors ALSA sound/isa/sb/emu8000.c)
+emu_init_hw:
+    pushad
+    push es
+
+    ; HWCF1=0x0059, HWCF2=0x0020, HWCF3=0x0000 (mute audio)
+    mov dx, 0x0400
+    mov al, 0x3D
+    mov bx, 0x0059
+    call emu_write16
+    mov al, 0x3E
+    mov bx, 0x0020
+    call emu_write16
+    mov al, 0x3F
+    xor bx, bx
+    call emu_write16
+
+    ; 1a. Turn off envelope engines on all 32 channels (DCYSUSV = 0x0080)
+    xor cl, cl
+.ch_env_off:
+    mov al, 0xA0
+    or al, cl
+    mov dx, 0x0400
+    mov bx, 0x0080
+    call emu_write16
+    inc cl
+    cmp cl, 32
+    jb .ch_env_off
+
+    ; 1b. Zero all other per-channel parameters on channels 0..31
+    xor cl, cl
+    xor ebx, ebx
+.ch_zero:
+    ; Data1 (+0x400) 16-bit: ENVVOL(4), ENVVAL(6), DCYSUS(7)
+    mov dx, 0x0400
+    mov al, 0x80
+    or al, cl
+    call emu_write16
+    mov al, 0xC0
+    or al, cl
+    call emu_write16
+    mov al, 0xE0
+    or al, cl
+    call emu_write16
+
+    ; Data2 (+0x402) 16-bit: ATKHLDV(4), LFO1VAL(5), ATKHLD(6), LFO2VAL(7)
+    mov dx, 0x0402
+    mov al, 0x80
+    or al, cl
+    call emu_write16
+    mov al, 0xA0
+    or al, cl
+    call emu_write16
+    mov al, 0xC0
+    or al, cl
+    call emu_write16
+    mov al, 0xE0
+    or al, cl
+    call emu_write16
+
+    ; Data3 (+0x800) 16-bit: IP(0), IFATN(1), PEFE(2), FMMOD(3), TREMFRQ(4), FM2FRQ2(5)
+    mov dx, 0x0800
+    mov al, cl
+    call emu_write16
+    mov al, 0x20
+    or al, cl
+    call emu_write16
+    mov al, 0x40
+    or al, cl
+    call emu_write16
+    mov al, 0x60
+    or al, cl
+    call emu_write16
+    mov al, 0x80
+    or al, cl
+    call emu_write16
+    mov al, 0xA0
+    or al, cl
+    call emu_write16
+
+    ; Data0 (+0x000) 32-bit: PTRX(1), VTFT(3), PSST(6), CSL(7)
+    xor dx, dx
+    mov al, 0x20
+    or al, cl
+    call emu_write32
+    mov al, 0x60
+    or al, cl
+    call emu_write32
+    mov al, 0xC0
+    or al, cl
+    call emu_write32
+    mov al, 0xE0
+    or al, cl
+    call emu_write32
+
+    ; Data1 (+0x400) 32-bit: CCCA(0)
+    mov dx, 0x0400
+    mov al, cl
+    call emu_write32
+
+    inc cl
+    cmp cl, 32
+    jb .ch_zero
+
+    ; 1c. Zero CPF(0) and CVCF(2) on Data0 (+0x000) for all 32 channels
+    xor cl, cl
+    xor dx, dx
+.ch_zero2:
+    mov al, cl
+    call emu_write32
+    mov al, 0x40
+    or al, cl
+    call emu_write32
+    inc cl
+    cmp cl, 32
+    jb .ch_zero2
+
+    ; 2. Zero DMA address pointers (Data1 +0x400, 32-bit)
+    mov dx, 0x0400
+    xor ebx, ebx
+    mov al, 0x34                ; SMALR
+    call emu_write32
+    mov al, 0x35                ; SMARR
+    call emu_write32
+    mov al, 0x36                ; SMALW
+    call emu_write32
+    mov al, 0x37                ; SMARW
+    call emu_write32
+
+    ; 3. Send ADIP initialization arrays (init1, wait >=24 ms, init2, init3, HWCF4..6, init4)
+    mov si, emu_init1
+    call emu_send_array
+
+    ; Wait for 2 BIOS timer tick transitions (~55-110 ms, safely >= 24 ms / 1024 clocks @ 44.1 kHz)
+    sti
+    push 0x0040
+    pop es
+    mov ch, 2
+.tick_outer:
+    mov eax, [es:0x006C]
+    mov edx, 0x00200000         ; Bounded cap so a stalled PIT never hangs boot
+.tick_spin:
+    cmp eax, [es:0x006C]
+    jne .tick_next
+    dec edx
+    jnz .tick_spin
+    jmp short .after_wait
+.tick_next:
+    dec ch
+    jnz .tick_outer
+.after_wait:
+
+    mov si, emu_init2
+    call emu_send_array
+    mov si, emu_init3
+    call emu_send_array
+
+    mov dx, 0x0400
+    mov al, 0x29                ; HWCF4 = 0
+    xor ebx, ebx
+    call emu_write32
+    mov al, 0x2A                ; HWCF5 = 0x83
+    mov ebx, 0x00000083
+    call emu_write32
+    mov al, 0x2D                ; HWCF6 = 0x8000
+    mov ebx, 0x00008000
+    call emu_write32
+
+    mov si, emu_init4
+    call emu_send_array
+
+    ; 4. Initialize FM / DRAM refresh channels 30 & 31
+    call emu_init_fm
+
+    ; 5. Terminate DRAM voices 0..29 (DCYSUSV = 0x807F)
+    xor cl, cl
+    mov dx, 0x0400
+    mov bx, 0x807F
+.term_lp:
+    mov al, 0xA0
+    or al, cl
+    call emu_write16
+    inc cl
+    cmp cl, 30
+    jb .term_lp
+
+    ; 6. Unmute EMU8000 audio output (HWCF3 = 0x0004)
+    mov al, 0x3F
+    mov dx, 0x0400
+    mov bx, 0x0004
+    call emu_write16
+
+    pop es
+    popad
+    ret
+
+emu_init_fm:
+    ; Channel 30 (FM left / DRAM refresh)
+    mov dx, 0x0400
+    mov al, 0xBE                ; DCYSUSV ch 30
+    mov bx, 0x0080
+    call emu_write16
+    xor dx, dx
+    mov al, 0xDE                ; PSST ch 30
+    mov ebx, 0xFFFFFFE0
+    call emu_write32
+    mov al, 0xFE                ; CSL ch 30
+    mov ebx, 0x00FFFFE8
+    call emu_write32
+    mov al, 0x3E                ; PTRX ch 30
+    xor ebx, ebx
+    call emu_write32
+    mov al, 0x1E                ; CPF ch 30
+    xor ebx, ebx
+    call emu_write32
+    mov dx, 0x0400
+    mov al, 0x1E                ; CCCA ch 30
+    mov ebx, 0x00FFFFE3
+    call emu_write32
+
+    ; Channel 31 (FM right / DRAM refresh)
+    mov al, 0xBF                ; DCYSUSV ch 31
+    mov bx, 0x0080
+    call emu_write16
+    xor dx, dx
+    mov al, 0xDF                ; PSST ch 31
+    mov ebx, 0x00FFFFF0
+    call emu_write32
+    mov al, 0xFF                ; CSL ch 31
+    mov ebx, 0x00FFFFF8
+    call emu_write32
+    mov al, 0x3F                ; PTRX ch 31
+    xor ebx, ebx
+    call emu_write32
+    mov al, 0x1F                ; CPF ch 31
+    mov ebx, 0x00008000
+    call emu_write32
+    mov dx, 0x0400
+    mov al, 0x1F                ; CCCA ch 31
+    mov ebx, 0x00FFFFF3
+    call emu_write32
+
+    ; Sync PTRX ch 30 on Pointer bit 12 (bounded waits)
+    xor dx, dx
+    mov al, 0x3E
+    xor bx, bx
+    call emu_write16
+
+    mov dx, [awe_base]
+    add dx, 0x0802
+    mov cx, 0xFFFF
+.w_hi:
+    in ax, dx
+    test ax, 0x1000
+    jnz .w_lo_init
+    loop .w_hi
+.w_lo_init:
+    mov cx, 0xFFFF
+.w_lo:
+    in ax, dx
+    test ax, 0x1000
+    jz .w_done
+    loop .w_lo
+.w_done:
+
+    xor dx, dx
+    mov al, 0x3E
+    mov bx, 0x4828
+    call emu_write16
+
+    mov dx, [awe_base]
+    add dx, 0x0802
+    mov al, 0x3C
+    out dx, al
+    mov dx, [awe_base]
+    add dx, 0x0400
+    xor al, al
+    out dx, al
+
+    ; Skew volume & cutoff on channels 30 & 31
+    xor dx, dx
+    mov ebx, 0x8000FFFF
+    mov al, 0x7E                ; VTFT ch 30
+    call emu_write32
+    mov al, 0x7F                ; VTFT ch 31
+    call emu_write32
+    ret
+
+; SI = pointer to 128-word ADIP init array (32 x INIT1, 32 x INIT2, 32 x INIT3, 32 x INIT4)
+emu_send_array:
+    push ax
+    push bx
+    push cx
+    push dx
+    push si
+    cld
+
+    ; INIT1: reg 2 (0x40|ch), Data1 (+0x400)
+    mov dx, 0x0400
+    xor cl, cl
+.a1:
+    lodsw
+    mov bx, ax
+    mov al, 0x40
+    or al, cl
+    call emu_write16
+    inc cl
+    cmp cl, 32
+    jb .a1
+
+    ; INIT2: reg 2 (0x40|ch), Data2 (+0x402)
+    mov dx, 0x0402
+    xor cl, cl
+.a2:
+    lodsw
+    mov bx, ax
+    mov al, 0x40
+    or al, cl
+    call emu_write16
+    inc cl
+    cmp cl, 32
+    jb .a2
+
+    ; INIT3: reg 3 (0x60|ch), Data1 (+0x400)
+    mov dx, 0x0400
+    xor cl, cl
+.a3:
+    lodsw
+    mov bx, ax
+    mov al, 0x60
+    or al, cl
+    call emu_write16
+    inc cl
+    cmp cl, 32
+    jb .a3
+
+    ; INIT4: reg 3 (0x60|ch), Data2 (+0x402)
+    mov dx, 0x0402
+    xor cl, cl
+.a4:
+    lodsw
+    mov bx, ax
+    mov al, 0x60
+    or al, cl
+    call emu_write16
+    inc cl
+    cmp cl, 32
+    jb .a4
+
+    pop si
+    pop dx
+    pop cx
+    pop bx
+    pop ax
+    ret
+
+; AL = (reg << 5) | chan, DX = port offset from [awe_base], BX = 16-bit value
+emu_write16:
+    push ax
+    push dx
+    push dx
+    mov dx, [awe_base]
+    add dx, 0x0802
+    xor ah, ah
+    out dx, ax
+    pop dx
+    add dx, [awe_base]
+    mov ax, bx
+    out dx, ax
+    pop dx
+    pop ax
+    ret
+
+; AL = (reg << 5) | chan, DX = port offset from [awe_base] -> AX = 16-bit value
+emu_read16:
+    push dx
+    push dx
+    mov dx, [awe_base]
+    add dx, 0x0802
+    xor ah, ah
+    out dx, ax
+    pop dx
+    add dx, [awe_base]
+    in ax, dx
+    pop dx
+    ret
+
+; AL = (reg << 5) | chan, DX = port offset from [awe_base], EBX = 32-bit value
+emu_write32:
+    push ax
+    push dx
+    push dx
+    mov dx, [awe_base]
+    add dx, 0x0802
+    xor ah, ah
+    out dx, ax
+    pop dx
+    add dx, [awe_base]
+    mov eax, ebx
+    out dx, ax
+    add dx, 2
+    shr eax, 16
+    out dx, ax
+    pop dx
+    pop ax
+    ret
+
+; ADIP EMU8000 initialization arrays (128 words each, verbatim from ALSA emu8000.c)
+emu_init1:
+    dw 0x03ff, 0x0030, 0x07ff, 0x0130, 0x0bff, 0x0230, 0x0fff, 0x0330
+    dw 0x13ff, 0x0430, 0x17ff, 0x0530, 0x1bff, 0x0630, 0x1fff, 0x0730
+    dw 0x23ff, 0x0830, 0x27ff, 0x0930, 0x2bff, 0x0a30, 0x2fff, 0x0b30
+    dw 0x33ff, 0x0c30, 0x37ff, 0x0d30, 0x3bff, 0x0e30, 0x3fff, 0x0f30
+
+    dw 0x43ff, 0x0030, 0x47ff, 0x0130, 0x4bff, 0x0230, 0x4fff, 0x0330
+    dw 0x53ff, 0x0430, 0x57ff, 0x0530, 0x5bff, 0x0630, 0x5fff, 0x0730
+    dw 0x63ff, 0x0830, 0x67ff, 0x0930, 0x6bff, 0x0a30, 0x6fff, 0x0b30
+    dw 0x73ff, 0x0c30, 0x77ff, 0x0d30, 0x7bff, 0x0e30, 0x7fff, 0x0f30
+
+    dw 0x83ff, 0x0030, 0x87ff, 0x0130, 0x8bff, 0x0230, 0x8fff, 0x0330
+    dw 0x93ff, 0x0430, 0x97ff, 0x0530, 0x9bff, 0x0630, 0x9fff, 0x0730
+    dw 0xa3ff, 0x0830, 0xa7ff, 0x0930, 0xabff, 0x0a30, 0xafff, 0x0b30
+    dw 0xb3ff, 0x0c30, 0xb7ff, 0x0d30, 0xbbff, 0x0e30, 0xbfff, 0x0f30
+
+    dw 0xc3ff, 0x0030, 0xc7ff, 0x0130, 0xcbff, 0x0230, 0xcfff, 0x0330
+    dw 0xd3ff, 0x0430, 0xd7ff, 0x0530, 0xdbff, 0x0630, 0xdfff, 0x0730
+    dw 0xe3ff, 0x0830, 0xe7ff, 0x0930, 0xebff, 0x0a30, 0xefff, 0x0b30
+    dw 0xf3ff, 0x0c30, 0xf7ff, 0x0d30, 0xfbff, 0x0e30, 0xffff, 0x0f30
+
+emu_init2:
+    dw 0x03ff, 0x8030, 0x07ff, 0x8130, 0x0bff, 0x8230, 0x0fff, 0x8330
+    dw 0x13ff, 0x8430, 0x17ff, 0x8530, 0x1bff, 0x8630, 0x1fff, 0x8730
+    dw 0x23ff, 0x8830, 0x27ff, 0x8930, 0x2bff, 0x8a30, 0x2fff, 0x8b30
+    dw 0x33ff, 0x8c30, 0x37ff, 0x8d30, 0x3bff, 0x8e30, 0x3fff, 0x8f30
+
+    dw 0x43ff, 0x8030, 0x47ff, 0x8130, 0x4bff, 0x8230, 0x4fff, 0x8330
+    dw 0x53ff, 0x8430, 0x57ff, 0x8530, 0x5bff, 0x8630, 0x5fff, 0x8730
+    dw 0x63ff, 0x8830, 0x67ff, 0x8930, 0x6bff, 0x8a30, 0x6fff, 0x8b30
+    dw 0x73ff, 0x8c30, 0x77ff, 0x8d30, 0x7bff, 0x8e30, 0x7fff, 0x8f30
+
+    dw 0x83ff, 0x8030, 0x87ff, 0x8130, 0x8bff, 0x8230, 0x8fff, 0x8330
+    dw 0x93ff, 0x8430, 0x97ff, 0x8530, 0x9bff, 0x8630, 0x9fff, 0x8730
+    dw 0xa3ff, 0x8830, 0xa7ff, 0x8930, 0xabff, 0x8a30, 0xafff, 0x8b30
+    dw 0xb3ff, 0x8c30, 0xb7ff, 0x8d30, 0xbbff, 0x8e30, 0xbfff, 0x8f30
+
+    dw 0xc3ff, 0x8030, 0xc7ff, 0x8130, 0xcbff, 0x8230, 0xcfff, 0x8330
+    dw 0xd3ff, 0x8430, 0xd7ff, 0x8530, 0xdbff, 0x8630, 0xdfff, 0x8730
+    dw 0xe3ff, 0x8830, 0xe7ff, 0x8930, 0xebff, 0x8a30, 0xefff, 0x8b30
+    dw 0xf3ff, 0x8c30, 0xf7ff, 0x8d30, 0xfbff, 0x8e30, 0xffff, 0x8f30
+
+emu_init3:
+    dw 0x0C10, 0x8470, 0x14FE, 0xB488, 0x167F, 0xA470, 0x18E7, 0x84B5
+    dw 0x1B6E, 0x842A, 0x1F1D, 0x852A, 0x0DA3, 0x8F7C, 0x167E, 0xF254
+    dw 0x0000, 0x842A, 0x0001, 0x852A, 0x18E6, 0x8BAA, 0x1B6D, 0xF234
+    dw 0x229F, 0x8429, 0x2746, 0x8529, 0x1F1C, 0x86E7, 0x229E, 0xF224
+
+    dw 0x0DA4, 0x8429, 0x2C29, 0x8529, 0x2745, 0x87F6, 0x2C28, 0xF254
+    dw 0x383B, 0x8428, 0x320F, 0x8528, 0x320E, 0x8F02, 0x1341, 0xF264
+    dw 0x3EB6, 0x8428, 0x3EB9, 0x8528, 0x383A, 0x8FA9, 0x3EB5, 0xF294
+    dw 0x3EB7, 0x8474, 0x3EBA, 0x8575, 0x3EB8, 0xC4C3, 0x3EBB, 0xC5C3
+
+    dw 0x0000, 0xA404, 0x0001, 0xA504, 0x141F, 0x8671, 0x14FD, 0x8287
+    dw 0x3EBC, 0xE610, 0x3EC8, 0x8C7B, 0x031A, 0x87E6, 0x3EC8, 0x86F7
+    dw 0x3EC0, 0x821E, 0x3EBE, 0xD208, 0x3EBD, 0x821F, 0x3ECA, 0x8386
+    dw 0x3EC1, 0x8C03, 0x3EC9, 0x831E, 0x3ECA, 0x8C4C, 0x3EBF, 0x8C55
+
+    dw 0x3EC9, 0xC208, 0x3EC4, 0xBC84, 0x3EC8, 0x8EAD, 0x3EC8, 0xD308
+    dw 0x3EC2, 0x8F7E, 0x3ECB, 0x8219, 0x3ECB, 0xD26E, 0x3EC5, 0x831F
+    dw 0x3EC6, 0xC308, 0x3EC3, 0xB2FF, 0x3EC9, 0x8265, 0x3EC9, 0x8319
+    dw 0x1342, 0xD36E, 0x3EC7, 0xB3FF, 0x0000, 0x8365, 0x1420, 0x9570
+
+emu_init4:
+    dw 0x0C10, 0x8470, 0x14FE, 0xB488, 0x167F, 0xA470, 0x18E7, 0x84B5
+    dw 0x1B6E, 0x842A, 0x1F1D, 0x852A, 0x0DA3, 0x0F7C, 0x167E, 0x7254
+    dw 0x0000, 0x842A, 0x0001, 0x852A, 0x18E6, 0x0BAA, 0x1B6D, 0x7234
+    dw 0x229F, 0x8429, 0x2746, 0x8529, 0x1F1C, 0x06E7, 0x229E, 0x7224
+
+    dw 0x0DA4, 0x8429, 0x2C29, 0x8529, 0x2745, 0x07F6, 0x2C28, 0x7254
+    dw 0x383B, 0x8428, 0x320F, 0x8528, 0x320E, 0x0F02, 0x1341, 0x7264
+    dw 0x3EB6, 0x8428, 0x3EB9, 0x8528, 0x383A, 0x0FA9, 0x3EB5, 0x7294
+    dw 0x3EB7, 0x8474, 0x3EBA, 0x8575, 0x3EB8, 0x44C3, 0x3EBB, 0x45C3
+
+    dw 0x0000, 0xA404, 0x0001, 0xA504, 0x141F, 0x0671, 0x14FD, 0x0287
+    dw 0x3EBC, 0xE610, 0x3EC8, 0x0C7B, 0x031A, 0x07E6, 0x3EC8, 0x86F7
+    dw 0x3EC0, 0x821E, 0x3EBE, 0xD208, 0x3EBD, 0x021F, 0x3ECA, 0x0386
+    dw 0x3EC1, 0x0C03, 0x3EC9, 0x031E, 0x3ECA, 0x8C4C, 0x3EBF, 0x0C55
+
+    dw 0x3EC9, 0xC208, 0x3EC4, 0xBC84, 0x3EC8, 0x0EAD, 0x3EC8, 0xD308
+    dw 0x3EC2, 0x8F7E, 0x3ECB, 0x0219, 0x3ECB, 0xD26E, 0x3EC5, 0x031F
+    dw 0x3EC6, 0xC308, 0x3EC3, 0x32FF, 0x3EC9, 0x0265, 0x3EC9, 0x8319
+    dw 0x1342, 0xD36E, 0x3EC7, 0x33FF, 0x0000, 0x8365, 0x1420, 0x9570
