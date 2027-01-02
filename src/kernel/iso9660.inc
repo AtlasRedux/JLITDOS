@@ -315,6 +315,7 @@ iso_find_in_dir:
     cmp byte [cs:dir_want_vol], ATTR_VOLUME_ID
     jne .vol_match_chk
     mov dword [cs:iso_next_off], 0x7FFFFFFF
+    jmp short .vol_matched          ; Exclusive ATTR_VOLUME_ID (0x08): return CD label unconditionally!
 .vol_match_chk:
     ; Wildcard-match CS:SI against CS:iso_vol_label11
     push si
@@ -331,6 +332,7 @@ iso_find_in_dir:
     inc di
     loop .vol_cmp_lp
     pop si
+.vol_matched:
     ; Matched volume label!
     push cs
     pop es

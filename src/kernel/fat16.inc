@@ -1570,9 +1570,15 @@ fat_find_in_dir:
     cmp ah, 0x0F
     je .pop_next
     test al, ATTR_VOLUME_ID
-    jz .match_name
+    jz .not_vol_ent
     test byte [cs:dir_want_vol], ATTR_VOLUME_ID
     jz .pop_next
+    cmp byte [cs:dir_want_vol], ATTR_VOLUME_ID
+    je .vol_hit                     ; Exclusive ATTR_VOLUME_ID (0x08): return label unconditionally!
+    jmp short .match_name
+.not_vol_ent:
+    cmp byte [cs:dir_want_vol], ATTR_VOLUME_ID
+    je .pop_next
 .match_name:
     ; Match 11 chars with '?' wildcard support
     push cx
@@ -1592,6 +1598,7 @@ fat_find_in_dir:
     pop bx
     pop si
     pop cx
+.vol_hit:
     pop eax
     ; Found match!
     mov [cs:found_dir_lba], eax

@@ -3330,9 +3330,17 @@ hma_int21_handler:
     mov al, [cs:active_vol_idx]
     mov [es:di + 0x10], al
     cmp al, 3
-    jne .ff_copy_pat
+    jne .ff_fat_vol_chk
     ; For ISO-9660 (Drive D:), pack 24-bit dir LBA in DTA[0..2], dir sector count in DTA[3],
     ; and 32-bit byte scan offset in DTA[0x11..0x14]!
+    cmp cl, ATTR_VOLUME_ID
+    jne .ff_iso_dir_ok
+    ; Exclusive ATTR_VOLUME_ID (0x08): always query the disc's root PVD volume label!
+    mov eax, [cs:iso_root_lba]
+    mov [cs:iso_cur_dir_lba], eax
+    mov eax, [cs:iso_root_len]
+    mov [cs:iso_cur_dir_len], eax
+.ff_iso_dir_ok:
     mov eax, [cs:iso_cur_dir_lba]
     mov [es:di + 0], eax
     mov eax, [cs:iso_cur_dir_len]
@@ -3354,6 +3362,11 @@ hma_int21_handler:
     cmp eax, [cs:iso_root_lba]
     jne .ff_copy_pat
     mov dword [es:di + 0x11], 0xFFFFFFFF ; Check PVD volume label first!
+    jmp short .ff_copy_pat
+.ff_fat_vol_chk:
+    cmp cl, ATTR_VOLUME_ID
+    jne .ff_copy_pat
+    mov word [es:di + 0], 0             ; Exclusive ATTR_VOLUME_ID (0x08): always search root dir!
 .ff_copy_pat:
     push di
     add di, 5
